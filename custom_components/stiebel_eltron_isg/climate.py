@@ -6,6 +6,7 @@ from typing import Any
 
 from homeassistant.components.climate import ClimateEntity, ClimateEntityDescription
 from homeassistant.components.climate.const import (
+    ATTR_HVAC_MODE,
     FAN_HIGH,
     FAN_LOW,
     FAN_MEDIUM,
@@ -15,7 +16,7 @@ from homeassistant.components.climate.const import (
     ClimateEntityFeature,
     HVACMode,
 )
-from homeassistant.const import UnitOfTemperature
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -77,14 +78,9 @@ WPM_TO_HA_PRESET = {
     0: PRESET_EMERGENCY,
 }
 
-HA_TO_WPM_PRESET = {
-    PRESET_READY: 1,
-    PRESET_PROGRAM: 2,
-    PRESET_COMFORT: 3,
-    PRESET_ECO: 4,
-    PRESET_WATER_HEATING: 5,
-    PRESET_EMERGENCY: 0,
-}
+# Every preset stands for exactly one raw mode, so these maps invert. The HVAC
+# maps below do not: several raw modes share one HVAC mode.
+HA_TO_WPM_PRESET = {preset: mode for mode, preset in WPM_TO_HA_PRESET.items()}
 
 HA_TO_WPM_HVAC = {
     HVACMode.AUTO: 2,
@@ -117,15 +113,14 @@ LWZ_TO_HA_PRESET = {
     0: PRESET_EMERGENCY,
 }
 
-HA_TO_LWZ_PRESET = {
-    PRESET_READY: 1,
-    PRESET_COMFORT: 3,
-    PRESET_ECO: 4,
-    PRESET_WATER_HEATING: 5,
-    PRESET_AUTO: 11,
-    PRESET_MANUAL: MANUAL_MODE,
-    PRESET_EMERGENCY: 0,
-}
+HA_TO_LWZ_PRESET = {preset: mode for mode, preset in LWZ_TO_HA_PRESET.items()}
+
+_BASE_FEATURES = (
+    ClimateEntityFeature.TARGET_TEMPERATURE
+    | ClimateEntityFeature.PRESET_MODE
+    | ClimateEntityFeature.TURN_OFF
+    | ClimateEntityFeature.TURN_ON
+)
 
 LWZ_TO_HA_FAN = {0: FAN_OFF, 1: FAN_LOW, 2: FAN_MEDIUM, 3: FAN_HIGH}
 HA_TO_LWZ_FAN = {k: i for i, k in LWZ_TO_HA_FAN.items()}
@@ -157,221 +152,162 @@ class StiebelEltronClimateEntityDescription(ClimateEntityDescription):
     sg_ready_room_target_register: ValueAccessor | None = None
 
 
-WPM_3I_CLIMATE_TYPES = [
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_1,
-        translation_key=CLIMATE_HK_1,
-        humidity_modbus_register=[
-            lambda api: api.system_values.relative_humidity,
-        ],
-        actual_temperature_register=[
-            lambda api: api.system_values.actual_temperature_fe7,
-            lambda api: api.system_values.actual_temperature_fek,
-        ],
-        eco_target_temp_register=lambda api: api.system_parameters.eco_temperature_hk_1,
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.comfort_temperature_hk_1
-        ),
-        min_temp=5,
-        max_temp=30,
-        eco_target_temp_write_field="eco_temperature_hk_1",
-        comfort_target_temp_write_field="comfort_temperature_hk_1",
-    ),
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_2,
-        translation_key=CLIMATE_HK_2,
-        # The WPM 3i API exposes no room temperature or humidity assigned to HK2.
-        humidity_modbus_register=[],
-        actual_temperature_register=[],
-        eco_target_temp_register=lambda api: api.system_parameters.eco_temperature_hk_2,
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.comfort_temperature_hk_2
-        ),
-        min_temp=5,
-        max_temp=30,
-        eco_target_temp_write_field="eco_temperature_hk_2",
-        comfort_target_temp_write_field="comfort_temperature_hk_2",
-    ),
-]
-
-WPM_CLIMATE_TYPES = [
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_1,
-        translation_key=CLIMATE_HK_1,
-        humidity_modbus_register=[
-            lambda api: api.system_values.room_temperatures[0].relative_humidity,
-            lambda api: api.system_values.relative_humidity,
-        ],
-        actual_temperature_register=[
-            lambda api: api.system_values.room_temperatures[0].actual_temperature,
-            lambda api: api.system_values.actual_temperature_fe7,
-            lambda api: api.system_values.actual_temperature_fek,
-        ],
-        eco_target_temp_register=lambda api: api.system_parameters.eco_temperature_hk_1,
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.comfort_temperature_hk_1
-        ),
-        min_temp=5,
-        max_temp=30,
-        eco_target_temp_write_field="eco_temperature_hk_1",
-        comfort_target_temp_write_field="comfort_temperature_hk_1",
-        sg_ready_load_temp_registers=(
-            (
-                lambda api: (
-                    api.extended_energy_management_settings.load_temperature_hc1_2
-                ),
-                "load_temperature_hc1_2",
-            ),
-            (
-                lambda api: (
-                    api.extended_energy_management_settings.load_temperature_hc1
-                ),
-                "load_temperature_hc1",
-            ),
-        ),
-        sg_ready_load_temp_requires_no_buffer=True,
-        sg_ready_room_target_register=lambda api: (
-            api.system_values.room_temperatures[0].set_temperature
-        ),
-    ),
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_2,
-        translation_key=CLIMATE_HK_2,
-        humidity_modbus_register=[
-            lambda api: api.system_values.room_temperatures[1].relative_humidity
-        ],
-        actual_temperature_register=[
-            lambda api: api.system_values.room_temperatures[1].actual_temperature
-        ],
-        eco_target_temp_register=lambda api: api.system_parameters.eco_temperature_hk_2,
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.comfort_temperature_hk_2
-        ),
-        min_temp=5,
-        max_temp=30,
-        eco_target_temp_write_field="eco_temperature_hk_2",
-        comfort_target_temp_write_field="comfort_temperature_hk_2",
-        sg_ready_load_temp_registers=(
-            (
-                lambda api: (
-                    api.extended_energy_management_settings.load_temperature_hc2_2
-                ),
-                "load_temperature_hc2_2",
-            ),
-            (
-                lambda api: (
-                    api.extended_energy_management_settings.load_temperature_hc2
-                ),
-                "load_temperature_hc2",
-            ),
-        ),
-        sg_ready_room_target_register=lambda api: (
-            api.system_values.room_temperatures[1].set_temperature
-        ),
-    ),
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_3,
-        translation_key=CLIMATE_HK_3,
-        humidity_modbus_register=[
-            lambda api: api.system_values.room_temperatures[2].relative_humidity
-        ],
-        actual_temperature_register=[
-            lambda api: api.system_values.room_temperatures[2].actual_temperature
-        ],
-        eco_target_temp_register=lambda api: api.system_parameters.eco_temperature_hk_3,
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.comfort_temperature_hk_3
-        ),
-        min_temp=5,
-        max_temp=30,
-        eco_target_temp_write_field="eco_temperature_hk_3",
-        comfort_target_temp_write_field="comfort_temperature_hk_3",
-        sg_ready_load_temp_registers=(
-            (
-                lambda api: (
-                    api.extended_energy_management_settings.load_temperature_hc3
-                ),
-                "load_temperature_hc3",
-            ),
-        ),
-        sg_ready_room_target_register=lambda api: (
-            api.system_values.room_temperatures[2].set_temperature
-        ),
-    ),
-]
-
-
-def _extension_circuit_climate(
-    circuit: int, key: str
+def _circuit(
+    key: str,
+    eco_field: str,
+    comfort_field: str,
+    *,
+    humidity: list[ValueAccessor],
+    temperature: list[ValueAccessor],
+    **kwargs: Any,
 ) -> StiebelEltronClimateEntityDescription:
-    """Describe heating circuit 4 or 5, which need the WPE extension module.
+    """Describe a heating circuit by its two setpoint fields and room sensors.
 
-    Only WPMsystem supports the module, and the entity is registered disabled,
-    like the circuit's sensors.
+    The range is the one of the WPM controllers unless stated otherwise.
     """
-    index = circuit - 1
-    comfort_field = f"comfort_temperature_hk_{circuit}"
-    eco_field = f"eco_temperature_hk_{circuit}"
     return StiebelEltronClimateEntityDescription(
         key=key,
         translation_key=key,
-        entity_registry_enabled_default=False,
-        humidity_modbus_register=[
-            lambda api: api.system_values.room_temperatures[index].relative_humidity
-        ],
-        actual_temperature_register=[
-            lambda api: api.system_values.room_temperatures[index].actual_temperature
-        ],
+        humidity_modbus_register=humidity,
+        actual_temperature_register=temperature,
         eco_target_temp_register=lambda api: getattr(api.system_parameters, eco_field),
         comfort_target_temp_register=lambda api: getattr(
             api.system_parameters, comfort_field
         ),
-        min_temp=5,
-        max_temp=30,
         eco_target_temp_write_field=eco_field,
         comfort_target_temp_write_field=comfort_field,
+        **{"min_temp": 5, "max_temp": 30} | kwargs,
     )
 
 
+def _room_circuit(
+    circuit: int,
+    key: str,
+    *,
+    humidity: tuple[ValueAccessor, ...] = (),
+    temperature: tuple[ValueAccessor, ...] = (),
+    **kwargs: Any,
+) -> StiebelEltronClimateEntityDescription:
+    """Describe a WPM heating circuit that has a room sensor slot of its own.
+
+    ``humidity`` and ``temperature`` are tried after that slot.
+    """
+    index = circuit - 1
+    return _circuit(
+        key,
+        f"eco_temperature_hk_{circuit}",
+        f"comfort_temperature_hk_{circuit}",
+        humidity=[
+            lambda api: api.system_values.room_temperatures[index].relative_humidity,
+            *humidity,
+        ],
+        temperature=[
+            lambda api: api.system_values.room_temperatures[index].actual_temperature,
+            *temperature,
+        ],
+        **kwargs,
+    )
+
+
+WPM_3I_CLIMATE_TYPES = [
+    _circuit(
+        CLIMATE_HK_1,
+        "eco_temperature_hk_1",
+        "comfort_temperature_hk_1",
+        humidity=[lambda api: api.system_values.relative_humidity],
+        temperature=[
+            lambda api: api.system_values.actual_temperature_fe7,
+            lambda api: api.system_values.actual_temperature_fek,
+        ],
+    ),
+    # The WPM 3i API exposes no room temperature or humidity assigned to HK2.
+    _circuit(
+        CLIMATE_HK_2,
+        "eco_temperature_hk_2",
+        "comfort_temperature_hk_2",
+        humidity=[],
+        temperature=[],
+    ),
+]
+
+
+def _load_temperature(field: str) -> tuple[ValueAccessor, str]:
+    """Pair an SG Ready load temperature field with its accessor."""
+    return (
+        lambda api: getattr(api.extended_energy_management_settings, field),
+        field,
+    )
+
+
+def _sg_ready_room_circuit(
+    circuit: int,
+    key: str,
+    load_temperature_fields: tuple[str, ...],
+    **kwargs: Any,
+) -> StiebelEltronClimateEntityDescription:
+    """Describe a WPM heating circuit that follows the SG Ready targets.
+
+    ``load_temperature_fields`` are the circuit's SG Ready load temperatures,
+    the first readable one applies.
+    """
+    index = circuit - 1
+    return _room_circuit(
+        circuit,
+        key,
+        sg_ready_load_temp_registers=tuple(
+            _load_temperature(field) for field in load_temperature_fields
+        ),
+        sg_ready_room_target_register=lambda api: (
+            api.system_values.room_temperatures[index].set_temperature
+        ),
+        **kwargs,
+    )
+
+
+WPM_CLIMATE_TYPES = [
+    _sg_ready_room_circuit(
+        1,
+        CLIMATE_HK_1,
+        ("load_temperature_hc1_2", "load_temperature_hc1"),
+        sg_ready_load_temp_requires_no_buffer=True,
+        humidity=(lambda api: api.system_values.relative_humidity,),
+        temperature=(
+            lambda api: api.system_values.actual_temperature_fe7,
+            lambda api: api.system_values.actual_temperature_fek,
+        ),
+    ),
+    _sg_ready_room_circuit(
+        2, CLIMATE_HK_2, ("load_temperature_hc2_2", "load_temperature_hc2")
+    ),
+    _sg_ready_room_circuit(3, CLIMATE_HK_3, ("load_temperature_hc3",)),
+]
+
+# Heating circuits 4 and 5 need the WPE extension module. Only WPMsystem
+# supports it, and the entities are registered disabled, like the circuits'
+# sensors.
 WPMSYSTEM_CLIMATE_TYPES = [
     *WPM_CLIMATE_TYPES,
-    _extension_circuit_climate(4, CLIMATE_HK_4),
-    _extension_circuit_climate(5, CLIMATE_HK_5),
+    _room_circuit(4, CLIMATE_HK_4, entity_registry_enabled_default=False),
+    _room_circuit(5, CLIMATE_HK_5, entity_registry_enabled_default=False),
 ]
 
 
 LWZ_CLIMATE_TYPES = [
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_1,
-        translation_key=CLIMATE_HK_1,
-        humidity_modbus_register=[lambda api: api.system_values.relative_humidity_hc1],
-        actual_temperature_register=[lambda api: api.system_values.actual_room_t_hc1],
-        eco_target_temp_register=lambda api: (
-            api.system_parameters.room_temperature_night_hk1
-        ),
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.room_temperature_day_hk1
-        ),
+    _circuit(
+        CLIMATE_HK_1,
+        "room_temperature_night_hk1",
+        "room_temperature_day_hk1",
+        humidity=[lambda api: api.system_values.relative_humidity_hc1],
+        temperature=[lambda api: api.system_values.actual_room_t_hc1],
         min_temp=10,
-        max_temp=30,
-        eco_target_temp_write_field="room_temperature_night_hk1",
-        comfort_target_temp_write_field="room_temperature_day_hk1",
     ),
-    StiebelEltronClimateEntityDescription(
-        key=CLIMATE_HK_2,
-        translation_key=CLIMATE_HK_2,
-        humidity_modbus_register=[lambda api: api.system_values.relative_humidity_hc2],
-        actual_temperature_register=[lambda api: api.system_values.actual_room_t_hc2],
-        eco_target_temp_register=lambda api: (
-            api.system_parameters.room_temperature_night_hk2
-        ),
-        comfort_target_temp_register=lambda api: (
-            api.system_parameters.room_temperature_day_hk2
-        ),
+    _circuit(
+        CLIMATE_HK_2,
+        "room_temperature_night_hk2",
+        "room_temperature_day_hk2",
+        humidity=[lambda api: api.system_values.relative_humidity_hc2],
+        temperature=[lambda api: api.system_values.actual_room_t_hc2],
         min_temp=10,
-        max_temp=30,
-        eco_target_temp_write_field="room_temperature_night_hk2",
-        comfort_target_temp_write_field="room_temperature_day_hk2",
     ),
 ]
 
@@ -407,7 +343,8 @@ async def async_setup_entry(
 class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
     """stiebel_eltron_isg climate class."""
 
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_target_temperature_step = 0.1
     # The controller's raw operating modes and their Home Assistant names.
     # Several raw modes map to one HVAC mode, so the raw value is what gets
     # compared and written.
@@ -418,12 +355,9 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
     sg_ready_load_temp_registers: tuple[tuple[ValueAccessor, str], ...] = ()
     sg_ready_load_temp_requires_no_buffer = False
     sg_ready_room_target_register: ValueAccessor | None = None
-    _attr_supported_features = (
-        ClimateEntityFeature.TARGET_TEMPERATURE
-        | ClimateEntityFeature.PRESET_MODE
-        | ClimateEntityFeature.TURN_OFF
-        | ClimateEntityFeature.TURN_ON
-    )
+    # The raw modes in which the heat pump heats the rooms to a setpoint.
+    _running_modes: frozenset[int]
+    _attr_supported_features = _BASE_FEATURES
 
     def __init__(
         self,
@@ -436,7 +370,6 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
 
         self._attr_min_temp = description.min_temp
         self._attr_max_temp = description.max_temp
-        self._attr_target_temperature_step = 0.1
 
         super().__init__(coordinator, config_entry)
 
@@ -474,7 +407,7 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
                     self.eco_target_temp_register,
                 )
             )
-        return self.target_temperature is not None
+        return self.native_target_temperature is not None
 
     @property
     def operation_mode(self) -> int | None:
@@ -494,7 +427,11 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
 
     @property
     def current_humidity(self) -> int | None:
-        """Return the current humidity."""
+        """Return the current humidity.
+
+        A reading of 0 is skipped as a sensor that is not there: unlike 0 °C,
+        0 % relative humidity does not occur in a room.
+        """
         for accessor in self.humidity_modbus_register:
             value = self._read_accessor(accessor)
             if value == 0:
@@ -504,15 +441,22 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
         return None
 
     @property
-    def current_temperature(self) -> float | None:
-        """Return the current temperature."""
+    def native_current_temperature(self) -> float | None:
+        """Return the current temperature.
+
+        A sensor that reads exactly 0 only yields to a later one that reports
+        something else: an unused sensor input may read 0 rather than the
+        unavailable marker, but 0 °C is also a real room temperature, so it is
+        reported when no other sensor has a reading.
+        """
+        zero: float | None = None
         for accessor in self.actual_temperature_register:
             value = self._read_accessor(accessor)
             if value == 0:
-                continue
-            if value is not None:
+                zero = value
+            elif value is not None:
                 return value
-        return None
+        return zero
 
     @property
     def _sg_ready_state(self) -> int | None:
@@ -570,7 +514,7 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
         return self.comfort_target_temp_write_field
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach.
 
         A written target only holds for the field it was written to. Once the
@@ -603,6 +547,11 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature.
 
+        The service may pass a mode along. It is written first, so that the
+        temperature goes to the setpoint this entity shows for that mode, not
+        to the one of the mode left. Only eco has a setpoint of its own; every
+        other mode, LWZ manual operation included, uses the comfort setpoint.
+
         While SG Ready heats to the load temperature, that load temperature is the
         target shown, so it is also the one changed. In SG Ready maximum operation
         no settable value is the target, so a change is refused.
@@ -612,8 +561,13 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
                 translation_domain=DOMAIN,
                 translation_key="sg_ready_maximum_operation",
             )
-        value = kwargs["temperature"]
+        value = kwargs[ATTR_TEMPERATURE]
+        hvac_mode = kwargs.get(ATTR_HVAC_MODE)
         async with self.coordinator.write_lock:
+            if hvac_mode is not None:
+                await self._write_operating_mode_locked(
+                    self._mode_by_hvac.get(hvac_mode)
+                )
             # The field depends on the mode, which another entity may be
             # writing right now, so it is chosen under the same lock.
             field = self._target_temp_write_field
@@ -622,7 +576,7 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
                     translation_domain=DOMAIN,
                     translation_key="operating_mode_unknown",
                 )
-            current = self.target_temperature
+            current = self.native_target_temperature
             if current is not None and math.isclose(current, value, abs_tol=1e-9):
                 return
 
@@ -639,11 +593,13 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
         Several raw modes map to one Home Assistant mode, so the controller
         value is compared, not the mapped one.
         """
-        if new_mode is None:
-            return
         async with self.coordinator.write_lock:
-            if self.operation_mode != new_mode:
-                await self._write_field("operating_mode", new_mode)
+            await self._write_operating_mode_locked(new_mode)
+
+    async def _write_operating_mode_locked(self, new_mode: int | None) -> None:
+        """Write a raw operating mode; the caller holds the write lock."""
+        if new_mode is not None and self.operation_mode != new_mode:
+            await self._write_field("operating_mode", new_mode)
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -654,6 +610,21 @@ class StiebelEltronISGClimateEntity(StiebelEltronISGEntity, ClimateEntity):
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new operation mode."""
         await self._async_write_operating_mode(self._mode_by_hvac.get(hvac_mode))
+
+    async def async_turn_on(self) -> None:
+        """Start the mode behind AUTO unless the heat pump is running already.
+
+        Home Assistant's default sets an HVAC mode whatever the entity shows.
+        On a heat pump in eco or comfort operation that ended the mode, moved
+        the target to another setpoint and spent a write, although the entity
+        was on. Standby and emergency operation show as AUTO too but do not
+        heat the rooms to a setpoint, so turn_on still leaves them, like OFF
+        and an unknown mode.
+        """
+        async with self.coordinator.write_lock:
+            if self.operation_mode in self._running_modes:
+                return
+            await self._write_operating_mode_locked(self._mode_by_hvac[HVACMode.AUTO])
 
     @property
     def preset_mode(self) -> str | None:
@@ -701,24 +672,17 @@ class StiebelEltronWPMClimateEntity(StiebelEltronISGClimateEntity):
     _mode_by_hvac = HA_TO_WPM_HVAC
     _preset_by_mode = WPM_TO_HA_PRESET
     _mode_by_preset = HA_TO_WPM_PRESET
-
-    def __init__(
-        self,
-        coordinator: StiebelEltronDataCoordinator,
-        config_entry: StiebelEltronConfigEntry,
-        description: StiebelEltronClimateEntityDescription,
-    ) -> None:
-        """Initialize the climate entity."""
-        self._attr_hvac_modes = [HVACMode.AUTO, HVACMode.OFF]
-        self._attr_preset_modes = [
-            PRESET_READY,
-            PRESET_PROGRAM,
-            PRESET_ECO,
-            PRESET_COMFORT,
-            PRESET_WATER_HEATING,
-            PRESET_EMERGENCY,
-        ]
-        super().__init__(coordinator, config_entry, description)
+    # Program, comfort and eco operation.
+    _running_modes = frozenset({2, 3, ECO_MODE})
+    _attr_hvac_modes = [HVACMode.AUTO, HVACMode.OFF]
+    _attr_preset_modes = [
+        PRESET_READY,
+        PRESET_PROGRAM,
+        PRESET_ECO,
+        PRESET_COMFORT,
+        PRESET_WATER_HEATING,
+        PRESET_EMERGENCY,
+    ]
 
 
 class StiebelEltronLWZClimateEntity(StiebelEltronISGClimateEntity):
@@ -728,27 +692,20 @@ class StiebelEltronLWZClimateEntity(StiebelEltronISGClimateEntity):
     _mode_by_hvac = HA_TO_LWZ_HVAC
     _preset_by_mode = LWZ_TO_HA_PRESET
     _mode_by_preset = HA_TO_LWZ_PRESET
-
-    def __init__(
-        self,
-        coordinator: StiebelEltronDataCoordinator,
-        config_entry: StiebelEltronConfigEntry,
-        description: StiebelEltronClimateEntityDescription,
-    ) -> None:
-        """Initialize the climate entity."""
-        self._attr_hvac_modes = [HVACMode.AUTO, HVACMode.OFF, HVACMode.HEAT]
-        self._attr_preset_modes = [
-            PRESET_READY,
-            PRESET_AUTO,
-            PRESET_MANUAL,
-            PRESET_ECO,
-            PRESET_COMFORT,
-            PRESET_WATER_HEATING,
-            PRESET_EMERGENCY,
-        ]
-        self._attr_fan_modes = [FAN_OFF, FAN_LOW, FAN_MEDIUM, FAN_HIGH]
-        super().__init__(coordinator, config_entry, description)
-        self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
+    # Automatic, comfort, eco and manual operation.
+    _running_modes = frozenset({11, 3, ECO_MODE, MANUAL_MODE})
+    _attr_hvac_modes = [HVACMode.AUTO, HVACMode.OFF, HVACMode.HEAT]
+    _attr_preset_modes = [
+        PRESET_READY,
+        PRESET_AUTO,
+        PRESET_MANUAL,
+        PRESET_ECO,
+        PRESET_COMFORT,
+        PRESET_WATER_HEATING,
+        PRESET_EMERGENCY,
+    ]
+    _attr_fan_modes = [FAN_OFF, FAN_LOW, FAN_MEDIUM, FAN_HIGH]
+    _attr_supported_features = _BASE_FEATURES | ClimateEntityFeature.FAN_MODE
 
     @property
     def _fan_stage_field(self) -> str | None:

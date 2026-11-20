@@ -5,7 +5,7 @@ https://github.com/pail23/stiebel_eltron_isg
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
@@ -18,8 +18,8 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from modbus_connection import ModbusError, ModbusUnit
-from modbus_connection.cli_helper import field_rows
-from modbus_connection.model import Component, ManualComponent
+from modbus_connection.cli_helper import field_rows, group_rows
+from modbus_connection.model import Component
 from pystiebeleltron import ControllerModel
 from pystiebeleltron.lwz import LwzStiebelEltronAPI
 from pystiebeleltron.wpm import WpmStiebelEltronAPI
@@ -43,6 +43,25 @@ def _is_read_only_write_error(err: AttributeError, field: str) -> bool:
         message.startswith(f"{field} is in the ")
         and message.endswith(" register space, which is read-only")
     )
+
+
+def _component_rows(component: Component) -> dict[str, Any]:
+    """Return the values a component holds, with its repeating groups.
+
+    The display text of ``field_rows`` is kept, since it carries the unit. A
+    field without a value is left out; it is looked up on the component
+    because the display text of "no value" is a dash, not None.
+    """
+    rows: dict[str, Any] = {
+        name: text
+        for name, text in field_rows(component)
+        if getattr(component, name) is not None
+    }
+    for name, instances in group_rows(component):
+        group = [_component_rows(instance) for instance in instances]
+        if any(group):
+            rows[name] = group
+    return rows
 
 
 def coordinator_display_name(model: ControllerModel) -> str:
@@ -170,14 +189,19 @@ class StiebelEltronDataCoordinator(DataUpdateCoordinator[None]):
         """Return the register layout family of the controller model."""
         return CONTROLLER_FAMILIES[self._model]
 
-    def get_raw_data(self) -> dict[str, Any]:
-        """Return the raw data from the heat pump."""
-        result: dict[str, Any] = {}
-        for component in vars(self._api).values():
+    def get_raw_data(self) -> dict[str, dict[str, Any]]:
+        """Return the values of every component, keyed by component.
+
+        The components are kept apart because some field names occur in more
+        than one of them. A component without any value is left out.
+        """
+        result: dict[str, dict[str, Any]] = {}
+        for name, component in vars(self._api).items():
             # APIs also contain polling helpers, which have no register fields.
-            if not isinstance(component, (Component, ManualComponent)):
+            if not isinstance(component, Component):
                 continue
-            result.update(field_rows(component))
+            if rows := _component_rows(component):
+                result[name] = rows
         return result
 
     async def _async_update_data(self) -> None:
@@ -264,6 +288,31 @@ class StiebelEltronDataCoordinator(DataUpdateCoordinator[None]):
     ) -> bool:
         """Check if a callable accessor has a value."""
         return self.get_value(value_reference) is not None
+
+    def offers_component(self, component: str) -> bool:
+        """Return True if the installed library has the optional ``component``.
+
+        Home Assistant Core pins a library release that may predate a component.
+        The library does not gain one while Home Assistant runs, so this never
+        changes for a loaded config entry.
+        """
+        return getattr(self._api, component, None) is not None
+
+    def serves_component(
+        self,
+        component: str,
+        registers: Iterable[Callable[[Any], float | int | None]],
+    ) -> bool:
+        """Return True if the library offers ``component`` and the unit answers it.
+
+        A controller that does not have an optional block reads it as
+        unavailable, and one that does may only answer it from a later poll on.
+        Entities that depend on such a component are therefore created once the
+        library offers it and at least one of ``registers`` holds a value.
+        """
+        if not self.offers_component(component):
+            return False
+        return any(self.has_value(register) for register in registers)
 
     async def write_component_value(
         self,

@@ -31,6 +31,7 @@ from custom_components.stiebel_eltron_isg.number import (
     NUMBER_TYPES_WPM,
     NUMBER_TYPES_WPM_3I,
     NUMBER_TYPES_WPMSYSTEM,
+    THZ_VENTILATION_NUMBER_TYPES,
 )
 
 _NUMBER_DESCRIPTION_LISTS = (
@@ -38,6 +39,11 @@ _NUMBER_DESCRIPTION_LISTS = (
     ("NUMBER_TYPES_WPM", WpmStiebelEltronAPI, NUMBER_TYPES_WPM),
     ("NUMBER_TYPES_THZ", WpmStiebelEltronAPI, NUMBER_TYPES_THZ),
     ("NUMBER_TYPES_WPMSYSTEM", WpmStiebelEltronAPI, NUMBER_TYPES_WPMSYSTEM),
+    (
+        "THZ_VENTILATION_NUMBER_TYPES",
+        WpmStiebelEltronAPI,
+        THZ_VENTILATION_NUMBER_TYPES,
+    ),
     (
         "NUMBER_TYPES_WPM_3I",
         Wpm3iStiebelEltronAPI,
@@ -66,9 +72,17 @@ _CLIMATE_WRITE_FIELDS = (
 # comfort and eco setpoints on WPMsystem, the range the entities advertise.
 _UNVALIDATED_WRITE_FIELDS = frozenset({
     (WpmStiebelEltronAPI, "system_parameters", "heating_curve_rise_hk_3"),
-    # SG Ready load temperatures: the library accepts any value, the number
-    # entities offer the ranges of the ISG (20-30 degC for HK 2-5, 20-50 degC for
-    # HK 1 / buffer and the buffer, 40-65 degC for hot water).
+    *(
+        (WpmStiebelEltronAPI, "system_parameters", f"{field}_hk_{circuit}")
+        for circuit in (4, 5)
+        for field in (
+            "comfort_temperature",
+            "eco_temperature",
+            "heating_curve_rise",
+        )
+    ),
+    # SG Ready load temperatures: the library accepts any value; the entities
+    # advertise the ranges the ISG page "Power consumption control" offers.
     *(
         (WpmStiebelEltronAPI, "extended_energy_management_settings", field)
         for field in (
@@ -79,15 +93,6 @@ _UNVALIDATED_WRITE_FIELDS = frozenset({
             "load_temperature_hc5",
             "load_temperature_buffer",
             "load_temperature_dhw_2",
-        )
-    ),
-    *(
-        (WpmStiebelEltronAPI, "system_parameters", f"{field}_hk_{circuit}")
-        for circuit in (4, 5)
-        for field in (
-            "comfort_temperature",
-            "eco_temperature",
-            "heating_curve_rise",
         )
     ),
 })
@@ -149,6 +154,14 @@ def _write_range_cases() -> list[WriteRangeCase]:
     for list_name, api_class, descriptions in _NUMBER_DESCRIPTION_LISTS:
         for number_description in descriptions:
             if number_description.write_field is None:
+                continue
+            # Gated at runtime: a library that predates the component has none
+            # of its fields, so there is nothing to validate against.
+            if (
+                list_name.startswith("THZ_VENTILATION")
+                and getattr(_api(api_class), number_description.write_component, None)
+                is None
+            ):
                 continue
             cases.append(
                 WriteRangeCase(

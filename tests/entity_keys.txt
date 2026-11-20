@@ -110,6 +110,8 @@ emergency_heating_1
 emergency_heating_1_2
 emergency_heating_2
 error_status
+estimated_water_inverter_cop_dhw_hp_1
+estimated_water_inverter_cop_heating_hp_1
 evaporator_defrost
 extract_air_actual
 extract_air_dew_point
@@ -258,3 +260,12 @@ sg_ready_load_temperature_hk4
 sg_ready_load_temperature_hk5
 sg_ready_load_temperature_buffer
 sg_ready_load_temperature_water
+exhaust_air_fan_control
+exhaust_air_flow_rate
+outside_air_temperature
+supply_air_fan_control
+supply_air_flow_rate
+supply_air_temperature
+ventilation_stage_comfort
+ventilation_stage_eco
+ventilation_stage_standby

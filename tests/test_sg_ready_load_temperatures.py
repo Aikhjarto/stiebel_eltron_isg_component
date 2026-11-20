@@ -114,7 +114,10 @@ def test_hk4_and_hk5_load_temperatures_are_disabled_by_default() -> None:
     """Like the other circuit 4/5 entities, they need the extension module."""
     enabled = {
         description.key: description.entity_registry_enabled_default
-        for description in number_module.SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES
+        for description in (
+            *number_module.SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES,
+            *number_module.SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES_HK4_HK5,
+        )
     }
     assert enabled == {
         SG_READY_LOAD_TEMPERATURE_HK1: True,
@@ -127,32 +130,36 @@ def test_hk4_and_hk5_load_temperatures_are_disabled_by_default() -> None:
     }
 
 
+HK4_HK5 = {SG_READY_LOAD_TEMPERATURE_HK4, SG_READY_LOAD_TEMPERATURE_HK5}
+ALL_KEYS = {key for key, *_ in LOAD_TEMPERATURES}
+
+
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        (ControllerModel.WPM_3, True),
-        (ControllerModel.WPMsystem, True),
-        (ControllerModel.LWZ_R290, True),
-        (ControllerModel.WPM_3i, False),
-        (ControllerModel.LWZ, False),
+        (ControllerModel.WPMsystem, ALL_KEYS),
+        (ControllerModel.WPM_3, ALL_KEYS - HK4_HK5),
+        (ControllerModel.LWZ_R290, ALL_KEYS - HK4_HK5),
+        (ControllerModel.WPM_3i, set()),
+        (ControllerModel.LWZ, set()),
     ],
 )
-async def test_load_temperatures_only_on_the_wpm_family(model, expected) -> None:
-    """WPM 3i and LWZ do not get the WPM load temperature registers."""
+async def test_load_temperatures_per_controller_model(model, expected) -> None:
+    """The WPM family gets the load temperatures, circuits 4/5 only on WPMsystem."""
     entry = SimpleNamespace(
         runtime_data=SimpleNamespace(model=model, family=CONTROLLER_FAMILIES[model])
     )
     add_entities = MagicMock()
-    with patch.object(
-        number_module,
-        "StiebelEltronISGNumberEntity",
-        side_effect=lambda coordinator, config_entry, description: description.key,
+    with (
+        patch.object(
+            number_module,
+            "StiebelEltronISGNumberEntity",
+            side_effect=lambda coordinator, config_entry, description: description.key,
+        ),
+        # The THZ ventilation stages are added once the controller serves them.
+        patch.object(number_module, "async_add_when_served"),
     ):
         await number_module.async_setup_entry(None, entry, add_entities)
 
-    keys = set(add_entities.call_args.args[0])
-    assert (
-        {key for key, *_ in LOAD_TEMPERATURES} <= keys
-        if expected
-        else not ({key for key, *_ in LOAD_TEMPERATURES} & keys)
-    )
+    added = {key for call in add_entities.call_args_list for key in call.args[0]}
+    assert added & ALL_KEYS == expected

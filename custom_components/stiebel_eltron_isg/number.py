@@ -2,8 +2,10 @@
 
 from dataclasses import dataclass, replace
 import math
+from typing import Any
 
 from homeassistant.components.number import (
+    NumberDeviceClass,
     NumberEntity,
     NumberEntityDescription,
     NumberMode,
@@ -61,13 +63,16 @@ from .const import (
     SG_READY_LOAD_TEMPERATURE_HK4,
     SG_READY_LOAD_TEMPERATURE_HK5,
     SG_READY_LOAD_TEMPERATURE_WATER,
+    VENTILATION_STAGE_COMFORT,
+    VENTILATION_STAGE_ECO,
+    VENTILATION_STAGE_STANDBY,
 )
 from .coordinator import (
     ControllerFamily,
     StiebelEltronConfigEntry,
     StiebelEltronDataCoordinator,
 )
-from .entity import StiebelEltronISGEntity, ValueAccessor
+from .entity import StiebelEltronISGEntity, ValueAccessor, async_add_when_served
 
 PARALLEL_UPDATES = 1
 
@@ -101,299 +106,169 @@ def number_mode(description: StiebelEltronNumberEntityDescription) -> NumberMode
     return NumberMode.AUTO
 
 
+def number_device_class(
+    description: StiebelEltronNumberEntityDescription,
+) -> NumberDeviceClass | None:
+    """Return the device class a number's unit stands for.
+
+    Home Assistant converts a temperature to the unit system of the instance
+    only when the device class says it is one. A hysteresis is a difference,
+    which converts without the offset of the scale.
+    """
+    if description.device_class is not None:
+        return description.device_class
+    if description.native_unit_of_measurement == UnitOfTemperature.CELSIUS:
+        return NumberDeviceClass.TEMPERATURE
+    if description.native_unit_of_measurement == UnitOfTemperature.KELVIN:
+        return NumberDeviceClass.TEMPERATURE_DELTA
+    return None
+
+
+def _number(
+    key: str,
+    field: str,
+    minimum: float,
+    maximum: float,
+    step: float,
+    **kwargs: Any,
+) -> StiebelEltronNumberEntityDescription:
+    """Describe a number that reads and writes one library field."""
+    component = kwargs.setdefault("write_component", "system_parameters")
+    return StiebelEltronNumberEntityDescription(
+        key=key,
+        translation_key=key,
+        native_min_value=minimum,
+        native_max_value=maximum,
+        native_step=step,
+        modbus_register=lambda api: getattr(getattr(api, component), field),
+        write_field=field,
+        **kwargs,
+    )
+
+
+def _temperature(
+    key: str,
+    field: str,
+    minimum: float,
+    maximum: float,
+    step: float = 0.1,
+    **kwargs: Any,
+) -> StiebelEltronNumberEntityDescription:
+    """Describe a temperature setpoint in degrees Celsius."""
+    return _number(
+        key,
+        field,
+        minimum,
+        maximum,
+        step,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        **kwargs,
+    )
+
+
+def _hysteresis(key: str, field: str) -> StiebelEltronNumberEntityDescription:
+    """Describe a flow temperature hysteresis of 1 to 5 K."""
+    return _number(
+        key, field, 1, 5, 0.1, native_unit_of_measurement=UnitOfTemperature.KELVIN
+    )
+
+
+def _curve_rise(
+    key: str, field: str, maximum: float = 3, **kwargs: Any
+) -> StiebelEltronNumberEntityDescription:
+    """Describe the unitless rise of a heating curve."""
+    return _number(key, field, 0, maximum, 0.01, **kwargs)
+
+
+def _stage(key: str, field: str, **kwargs: Any) -> StiebelEltronNumberEntityDescription:
+    """Describe a fan or ventilation stage, a whole number from 0 to 3."""
+    return _number(key, field, 0, 3, 1, enforce_step=True, **kwargs)
+
+
 NUMBER_TYPES_WPM_3I = [
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_TEMPERATURE_TARGET_HK1,
-        translation_key=COMFORT_TEMPERATURE_TARGET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=5,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.comfort_temperature_hk_1,
-        write_field="comfort_temperature_hk_1",
+    _temperature(COMFORT_TEMPERATURE_TARGET_HK1, "comfort_temperature_hk_1", 5, 30),
+    _temperature(ECO_TEMPERATURE_TARGET_HK1, "eco_temperature_hk_1", 5, 30),
+    _temperature(COMFORT_TEMPERATURE_TARGET_HK2, "comfort_temperature_hk_2", 5, 30),
+    _temperature(ECO_TEMPERATURE_TARGET_HK2, "eco_temperature_hk_2", 5, 30),
+    _temperature(DUALMODE_TEMPERATURE_HZG, "dual_mode_temp_hzg", -20, 40),
+    _temperature(COMFORT_WATER_TEMPERATURE_TARGET, "comfort_temperature_dhw", 10, 60),
+    _temperature(ECO_WATER_TEMPERATURE_TARGET, "eco_temperature_dhw", 10, 60),
+    _temperature(DUALMODE_TEMPERATURE_WW, "dual_mode_temp_ww", -20, 40),
+    _temperature(
+        AREA_COOLING_TARGET_ROOM_TEMPERATURE, "set_room_temperature_area", 20, 30
     ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_TEMPERATURE_TARGET_HK1,
-        translation_key=ECO_TEMPERATURE_TARGET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=5,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.eco_temperature_hk_1,
-        write_field="eco_temperature_hk_1",
+    _temperature(
+        AREA_COOLING_TARGET_FLOW_TEMPERATURE, "set_flow_temperature_area", 7, 25
     ),
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_TEMPERATURE_TARGET_HK2,
-        translation_key=COMFORT_TEMPERATURE_TARGET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=5,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.comfort_temperature_hk_2,
-        write_field="comfort_temperature_hk_2",
+    _hysteresis(AREA_COOLING_FLOW_TEMPERATURE_HYSTERESIS, "flow_temp_hysteresis_area"),
+    _temperature(
+        FAN_COOLING_TARGET_ROOM_TEMPERATURE, "set_room_temperature_fan", 20, 30
     ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_TEMPERATURE_TARGET_HK2,
-        translation_key=ECO_TEMPERATURE_TARGET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=5,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.eco_temperature_hk_2,
-        write_field="eco_temperature_hk_2",
+    _temperature(
+        FAN_COOLING_TARGET_FLOW_TEMPERATURE, "set_flow_temperature_fan", 7, 25
     ),
-    StiebelEltronNumberEntityDescription(
-        key=DUALMODE_TEMPERATURE_HZG,
-        translation_key=DUALMODE_TEMPERATURE_HZG,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=-20,
-        native_max_value=40,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.dual_mode_temp_hzg,
-        write_field="dual_mode_temp_hzg",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_WATER_TEMPERATURE_TARGET,
-        translation_key=COMFORT_WATER_TEMPERATURE_TARGET,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=60,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.comfort_temperature_dhw,
-        write_field="comfort_temperature_dhw",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_WATER_TEMPERATURE_TARGET,
-        translation_key=ECO_WATER_TEMPERATURE_TARGET,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=60,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.eco_temperature_dhw,
-        write_field="eco_temperature_dhw",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=DUALMODE_TEMPERATURE_WW,
-        translation_key=DUALMODE_TEMPERATURE_WW,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=-20,
-        native_max_value=40,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.dual_mode_temp_ww,
-        write_field="dual_mode_temp_ww",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=AREA_COOLING_TARGET_ROOM_TEMPERATURE,
-        translation_key=AREA_COOLING_TARGET_ROOM_TEMPERATURE,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.set_room_temperature_area,
-        write_field="set_room_temperature_area",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=AREA_COOLING_TARGET_FLOW_TEMPERATURE,
-        translation_key=AREA_COOLING_TARGET_FLOW_TEMPERATURE,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=7,
-        native_max_value=25,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.set_flow_temperature_area,
-        write_field="set_flow_temperature_area",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=AREA_COOLING_FLOW_TEMPERATURE_HYSTERESIS,
-        translation_key=AREA_COOLING_FLOW_TEMPERATURE_HYSTERESIS,
-        native_unit_of_measurement=UnitOfTemperature.KELVIN,
-        native_min_value=1,
-        native_max_value=5,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.flow_temp_hysteresis_area,
-        write_field="flow_temp_hysteresis_area",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_COOLING_TARGET_ROOM_TEMPERATURE,
-        translation_key=FAN_COOLING_TARGET_ROOM_TEMPERATURE,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.set_room_temperature_fan,
-        write_field="set_room_temperature_fan",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_COOLING_TARGET_FLOW_TEMPERATURE,
-        translation_key=FAN_COOLING_TARGET_FLOW_TEMPERATURE,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=7,
-        native_max_value=25,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.set_flow_temperature_fan,
-        write_field="set_flow_temperature_fan",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_COOLING_FLOW_TEMPERATURE_HYSTERESIS,
-        translation_key=FAN_COOLING_FLOW_TEMPERATURE_HYSTERESIS,
-        native_unit_of_measurement=UnitOfTemperature.KELVIN,
-        native_min_value=1,
-        native_max_value=5,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.flow_temp_hysteresis_fan,
-        write_field="flow_temp_hysteresis_fan",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_RISE_HK1,
-        translation_key=HEATING_CURVE_RISE_HK1,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=0.01,
-        modbus_register=lambda api: api.system_parameters.heating_curve_rise_hk_1,
-        write_field="heating_curve_rise_hk_1",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_RISE_HK2,
-        translation_key=HEATING_CURVE_RISE_HK2,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=0.01,
-        modbus_register=lambda api: api.system_parameters.heating_curve_rise_hk_2,
-        write_field="heating_curve_rise_hk_2",
-    ),
+    _hysteresis(FAN_COOLING_FLOW_TEMPERATURE_HYSTERESIS, "flow_temp_hysteresis_fan"),
+    _curve_rise(HEATING_CURVE_RISE_HK1, "heating_curve_rise_hk_1"),
+    _curve_rise(HEATING_CURVE_RISE_HK2, "heating_curve_rise_hk_2"),
 ]
 
-# SG Ready load temperatures: the targets SG Ready states 3 and 4 heat to, with
-# the ranges the ISG offers. HK 4 and HK 5 need the extension module and are
-# disabled by default like their other entities. "HK1 / buffer" is the buffer
-# temperature when a buffer cylinder is configured.
+
+def _load_temperature(
+    key: str, field: str, minimum: float, maximum: float, **kwargs: Any
+) -> StiebelEltronNumberEntityDescription:
+    """Describe an SG Ready load temperature.
+
+    These are the targets SG Ready operating states 3 and 4 heat to. They live
+    in the newer energy management block (holding registers 4271-4277); the
+    ranges are those the ISG page "Power consumption control" offers.
+    """
+    return _temperature(
+        key,
+        field,
+        minimum,
+        maximum,
+        write_component="extended_energy_management_settings",
+        **kwargs,
+    )
+
+
 SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES = [
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_HK1,
-        translation_key=SG_READY_LOAD_TEMPERATURE_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=50,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_hc1_2
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_hc1_2",
+    # "HK1 / buffer" is the buffer target when a buffer cylinder is configured.
+    _load_temperature(SG_READY_LOAD_TEMPERATURE_HK1, "load_temperature_hc1_2", 20, 50),
+    _load_temperature(SG_READY_LOAD_TEMPERATURE_HK2, "load_temperature_hc2_2", 20, 30),
+    _load_temperature(SG_READY_LOAD_TEMPERATURE_HK3, "load_temperature_hc3", 20, 30),
+    _load_temperature(
+        SG_READY_LOAD_TEMPERATURE_BUFFER, "load_temperature_buffer", 20, 50
     ),
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_HK2,
-        translation_key=SG_READY_LOAD_TEMPERATURE_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_hc2_2
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_hc2_2",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_HK3,
-        translation_key=SG_READY_LOAD_TEMPERATURE_HK3,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_hc3
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_hc3",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_HK4,
-        translation_key=SG_READY_LOAD_TEMPERATURE_HK4,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=30,
-        native_step=0.1,
-        entity_registry_enabled_default=False,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_hc4
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_hc4",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_HK5,
-        translation_key=SG_READY_LOAD_TEMPERATURE_HK5,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=30,
-        native_step=0.1,
-        entity_registry_enabled_default=False,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_hc5
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_hc5",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_BUFFER,
-        translation_key=SG_READY_LOAD_TEMPERATURE_BUFFER,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=20,
-        native_max_value=50,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_buffer
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_buffer",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=SG_READY_LOAD_TEMPERATURE_WATER,
-        translation_key=SG_READY_LOAD_TEMPERATURE_WATER,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=40,
-        native_max_value=65,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.extended_energy_management_settings.load_temperature_dhw_2
-        ),
-        write_component="extended_energy_management_settings",
-        write_field="load_temperature_dhw_2",
+    _load_temperature(
+        SG_READY_LOAD_TEMPERATURE_WATER, "load_temperature_dhw_2", 40, 65
     ),
 ]
 
+# Circuits 4 and 5 need the WPE extension module of WPMsystem, so their load
+# temperatures are registered disabled, like the circuits' other entities.
+SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES_HK4_HK5 = [
+    _load_temperature(
+        SG_READY_LOAD_TEMPERATURE_HK4,
+        "load_temperature_hc4",
+        20,
+        30,
+        entity_registry_enabled_default=False,
+    ),
+    _load_temperature(
+        SG_READY_LOAD_TEMPERATURE_HK5,
+        "load_temperature_hc5",
+        20,
+        30,
+        entity_registry_enabled_default=False,
+    ),
+]
 
 NUMBER_TYPES_WPM = [
     *NUMBER_TYPES_WPM_3I,
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_TEMPERATURE_TARGET_HK3,
-        translation_key=COMFORT_TEMPERATURE_TARGET_HK3,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=5,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.comfort_temperature_hk_3,
-        write_field="comfort_temperature_hk_3",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_TEMPERATURE_TARGET_HK3,
-        translation_key=ECO_TEMPERATURE_TARGET_HK3,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=5,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.eco_temperature_hk_3,
-        write_field="eco_temperature_hk_3",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_RISE_HK3,
-        translation_key=HEATING_CURVE_RISE_HK3,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=0.01,
-        modbus_register=lambda api: api.system_parameters.heating_curve_rise_hk_3,
-        write_field="heating_curve_rise_hk_3",
-    ),
+    _temperature(COMFORT_TEMPERATURE_TARGET_HK3, "comfort_temperature_hk_3", 5, 30),
+    _temperature(ECO_TEMPERATURE_TARGET_HK3, "eco_temperature_hk_3", 5, 30),
+    _curve_rise(HEATING_CURVE_RISE_HK3, "heating_curve_rise_hk_3"),
     *SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES,
 ]
 
@@ -407,41 +282,25 @@ def _extension_circuit_numbers(
     are registered disabled, like the circuits' sensors. The manual gives no
     range for them; 5 to 30 °C is what the ISG's object database declares.
     """
-    comfort_field = f"comfort_temperature_hk_{circuit}"
-    eco_field = f"eco_temperature_hk_{circuit}"
-    curve_field = f"heating_curve_rise_hk_{circuit}"
     return [
-        StiebelEltronNumberEntityDescription(
-            key=comfort_key,
-            translation_key=comfort_key,
-            native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-            native_min_value=5,
-            native_max_value=30,
-            native_step=0.1,
+        _temperature(
+            comfort_key,
+            f"comfort_temperature_hk_{circuit}",
+            5,
+            30,
             entity_registry_enabled_default=False,
-            modbus_register=lambda api: getattr(api.system_parameters, comfort_field),
-            write_field=comfort_field,
         ),
-        StiebelEltronNumberEntityDescription(
-            key=eco_key,
-            translation_key=eco_key,
-            native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-            native_min_value=5,
-            native_max_value=30,
-            native_step=0.1,
+        _temperature(
+            eco_key,
+            f"eco_temperature_hk_{circuit}",
+            5,
+            30,
             entity_registry_enabled_default=False,
-            modbus_register=lambda api: getattr(api.system_parameters, eco_field),
-            write_field=eco_field,
         ),
-        StiebelEltronNumberEntityDescription(
-            key=curve_key,
-            translation_key=curve_key,
-            native_min_value=0,
-            native_max_value=3,
-            native_step=0.01,
+        _curve_rise(
+            curve_key,
+            f"heating_curve_rise_hk_{circuit}",
             entity_registry_enabled_default=False,
-            modbus_register=lambda api: getattr(api.system_parameters, curve_field),
-            write_field=curve_field,
         ),
     ]
 
@@ -460,6 +319,7 @@ NUMBER_TYPES_WPMSYSTEM = [
         ECO_TEMPERATURE_TARGET_HK5,
         HEATING_CURVE_RISE_HK5,
     ),
+    *SG_READY_LOAD_TEMPERATURE_NUMBER_TYPES_HK4_HK5,
 ]
 
 
@@ -486,224 +346,85 @@ NUMBER_TYPES_THZ = [
     for description in NUMBER_TYPES_WPM
 ]
 
+# Ventilation stages of the THZ 5.1/7.1 (ISG Connect). They belong to the
+# optional ``ventilation_parameters`` component of the library, which releases
+# before 0.9.3 do not have, so these are only used where it is present. The
+# stage ECO was written 1 -> 2 -> 1 on a THZ 7.1 and the airflow followed
+# (124 -> 168 m3/h). The comfort and standby stages are the same kind of
+# register in the same block; standby was accepted and read back, but the unit
+# had the ventilation off at the time, so no airflow change was seen.
+THZ_VENTILATION_NUMBER_TYPES = [
+    _stage(
+        key,
+        key,
+        write_component="ventilation_parameters",
+        mode=NumberMode.BOX,
+    )
+    for key in (
+        VENTILATION_STAGE_COMFORT,
+        VENTILATION_STAGE_ECO,
+        VENTILATION_STAGE_STANDBY,
+    )
+]
+
 NUMBER_TYPES_LWZ = [
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_TEMPERATURE_TARGET_HK1,
-        translation_key=COMFORT_TEMPERATURE_TARGET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.room_temperature_day_hk1,
-        write_field="room_temperature_day_hk1",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_TEMPERATURE_TARGET_HK1,
-        translation_key=ECO_TEMPERATURE_TARGET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.room_temperature_night_hk1,
-        write_field="room_temperature_night_hk1",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_TEMPERATURE_TARGET_HK2,
-        translation_key=COMFORT_TEMPERATURE_TARGET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.room_temperature_day_hk2,
-        write_field="room_temperature_day_hk2",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_TEMPERATURE_TARGET_HK2,
-        translation_key=ECO_TEMPERATURE_TARGET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.room_temperature_night_hk2,
-        write_field="room_temperature_night_hk2",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_WATER_TEMPERATURE_TARGET,
-        translation_key=COMFORT_WATER_TEMPERATURE_TARGET,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=65,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.dhw_set_day,
-        write_field="dhw_set_day",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_WATER_TEMPERATURE_TARGET,
-        translation_key=ECO_WATER_TEMPERATURE_TARGET,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=65,
-        native_step=0.1,
-        modbus_register=lambda api: api.system_parameters.dhw_set_night,
-        write_field="dhw_set_night",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=MANUAL_WATER_TEMPERATURE_TARGET,
-        translation_key=MANUAL_WATER_TEMPERATURE_TARGET,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=65,
-        native_step=0.5,
-        enforce_step=True,
-        modbus_register=lambda api: api.system_parameters.dhw_set_manual,
-        write_field="dhw_set_manual",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=MANUAL_HC_SET_HK1,
-        translation_key=MANUAL_HC_SET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=65,
-        native_step=0.5,
-        enforce_step=True,
-        modbus_register=lambda api: api.system_parameters.manual_hc_set_hk1,
-        write_field="manual_hc_set_hk1",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=MANUAL_HC_SET_HK2,
-        translation_key=MANUAL_HC_SET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=65,
-        native_step=0.5,
-        enforce_step=True,
-        modbus_register=lambda api: api.system_parameters.manual_hc_set_hk2,
-        write_field="manual_hc_set_hk2",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_LEVEL_DAY,
-        translation_key=FAN_LEVEL_DAY,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=1,
-        modbus_register=lambda api: api.system_parameters.day_stage,
-        write_field="day_stage",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_LEVEL_NIGHT,
-        translation_key=FAN_LEVEL_NIGHT,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=1,
-        modbus_register=lambda api: api.system_parameters.night_stage,
-        write_field="night_stage",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_LEVEL_PARTY,
-        translation_key=FAN_LEVEL_PARTY,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=1,
-        modbus_register=lambda api: api.system_parameters.party_stage,
-        write_field="party_stage",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=FAN_LEVEL_MANUAL,
-        translation_key=FAN_LEVEL_MANUAL,
-        native_min_value=0,
-        native_max_value=3,
-        native_step=1,
-        modbus_register=lambda api: api.system_parameters.manual_stage,
-        write_field="manual_stage",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_COOLING_TEMPERATURE_TARGET_HK1,
-        translation_key=COMFORT_COOLING_TEMPERATURE_TARGET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.system_parameters.room_temperature_day_hk1_cooling
-        ),
-        write_field="room_temperature_day_hk1_cooling",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_COOLING_TEMPERATURE_TARGET_HK1,
-        translation_key=ECO_COOLING_TEMPERATURE_TARGET_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.system_parameters.room_temperature_night_hk1_cooling
-        ),
-        write_field="room_temperature_night_hk1_cooling",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=COMFORT_COOLING_TEMPERATURE_TARGET_HK2,
-        translation_key=COMFORT_COOLING_TEMPERATURE_TARGET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.system_parameters.room_temperature_day_hk2_cooling
-        ),
-        write_field="room_temperature_day_hk2_cooling",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=ECO_COOLING_TEMPERATURE_TARGET_HK2,
-        translation_key=ECO_COOLING_TEMPERATURE_TARGET_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=10,
-        native_max_value=30,
-        native_step=0.1,
-        modbus_register=lambda api: (
-            api.system_parameters.room_temperature_night_hk2_cooling
-        ),
-        write_field="room_temperature_night_hk2_cooling",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_RISE_HK1,
-        translation_key=HEATING_CURVE_RISE_HK1,
-        native_min_value=0,
-        native_max_value=5,
-        native_step=0.01,
-        modbus_register=lambda api: api.system_parameters.gradient_hk1,
-        write_field="gradient_hk1",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_RISE_HK2,
-        translation_key=HEATING_CURVE_RISE_HK2,
-        native_min_value=0,
-        native_max_value=5,
-        native_step=0.01,
-        modbus_register=lambda api: api.system_parameters.gradient_hk2,
-        write_field="gradient_hk2",
-    ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_LOW_END_HK1,
-        translation_key=HEATING_CURVE_LOW_END_HK1,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=0,
-        native_max_value=20,
-        native_step=0.5,
-        modbus_register=lambda api: api.system_parameters.low_end_hk1,
-        write_field="low_end_hk1",
-        # The input box no longer snaps to the 0.5 degree grid like the slider.
+    _temperature(COMFORT_TEMPERATURE_TARGET_HK1, "room_temperature_day_hk1", 10, 30),
+    _temperature(ECO_TEMPERATURE_TARGET_HK1, "room_temperature_night_hk1", 10, 30),
+    _temperature(COMFORT_TEMPERATURE_TARGET_HK2, "room_temperature_day_hk2", 10, 30),
+    _temperature(ECO_TEMPERATURE_TARGET_HK2, "room_temperature_night_hk2", 10, 30),
+    _temperature(COMFORT_WATER_TEMPERATURE_TARGET, "dhw_set_day", 10, 65),
+    _temperature(ECO_WATER_TEMPERATURE_TARGET, "dhw_set_night", 10, 65),
+    # The half-degree setpoints are checked on write: the input box does not
+    # snap to their grid like a slider would.
+    _temperature(
+        MANUAL_WATER_TEMPERATURE_TARGET,
+        "dhw_set_manual",
+        10,
+        65,
+        0.5,
         enforce_step=True,
     ),
-    StiebelEltronNumberEntityDescription(
-        key=HEATING_CURVE_LOW_END_HK2,
-        translation_key=HEATING_CURVE_LOW_END_HK2,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        native_min_value=0,
-        native_max_value=20,
-        native_step=0.5,
-        modbus_register=lambda api: api.system_parameters.low_end_hk2,
-        write_field="low_end_hk2",
-        enforce_step=True,
+    _temperature(
+        MANUAL_HC_SET_HK1, "manual_hc_set_hk1", 10, 65, 0.5, enforce_step=True
+    ),
+    _temperature(
+        MANUAL_HC_SET_HK2, "manual_hc_set_hk2", 10, 65, 0.5, enforce_step=True
+    ),
+    _stage(FAN_LEVEL_DAY, "day_stage"),
+    _stage(FAN_LEVEL_NIGHT, "night_stage"),
+    _stage(FAN_LEVEL_PARTY, "party_stage"),
+    _stage(FAN_LEVEL_MANUAL, "manual_stage"),
+    _temperature(
+        COMFORT_COOLING_TEMPERATURE_TARGET_HK1,
+        "room_temperature_day_hk1_cooling",
+        10,
+        30,
+    ),
+    _temperature(
+        ECO_COOLING_TEMPERATURE_TARGET_HK1,
+        "room_temperature_night_hk1_cooling",
+        10,
+        30,
+    ),
+    _temperature(
+        COMFORT_COOLING_TEMPERATURE_TARGET_HK2,
+        "room_temperature_day_hk2_cooling",
+        10,
+        30,
+    ),
+    _temperature(
+        ECO_COOLING_TEMPERATURE_TARGET_HK2,
+        "room_temperature_night_hk2_cooling",
+        10,
+        30,
+    ),
+    _curve_rise(HEATING_CURVE_RISE_HK1, "gradient_hk1", 5),
+    _curve_rise(HEATING_CURVE_RISE_HK2, "gradient_hk2", 5),
+    _temperature(
+        HEATING_CURVE_LOW_END_HK1, "low_end_hk1", 0, 20, 0.5, enforce_step=True
+    ),
+    _temperature(
+        HEATING_CURVE_LOW_END_HK2, "low_end_hk2", 0, 20, 0.5, enforce_step=True
     ),
 ]
 
@@ -732,6 +453,17 @@ async def async_setup_entry(
         StiebelEltronISGNumberEntity(coordinator, entry, description)
         for description in descriptions
     ])
+    if coordinator.model is ControllerModel.LWZ_R290:
+        # Only the THZ 7.1 (LWZ_R290) is confirmed on hardware.
+        async_add_when_served(
+            entry,
+            "ventilation_parameters",
+            THZ_VENTILATION_NUMBER_TYPES,
+            lambda description: StiebelEltronISGNumberEntity(
+                coordinator, entry, description
+            ),
+            async_add_devices,
+        )
 
 
 class StiebelEltronISGNumberEntity(StiebelEltronISGEntity, NumberEntity):
@@ -749,6 +481,7 @@ class StiebelEltronISGNumberEntity(StiebelEltronISGEntity, NumberEntity):
         self.entity_description = description
         super().__init__(coordinator, config_entry)
         self._attr_mode = number_mode(description)
+        self._attr_device_class = number_device_class(description)
         self.modbus_register = description.modbus_register
         self.write_component = description.write_component
         self.write_field = description.write_field
@@ -773,8 +506,16 @@ class StiebelEltronISGNumberEntity(StiebelEltronISGEntity, NumberEntity):
             step = self.native_step
             assert step is not None
             steps = (value - self.native_min_value) / step
-            if not math.isfinite(steps) or not math.isclose(
-                steps, round(steps), rel_tol=0, abs_tol=1e-9
+            # Home Assistant converts the value of an instance that shows
+            # another unit, but offers the native step unchanged, so a value
+            # picked there rarely lands on the grid. It is moved to the nearest
+            # step instead of being refused.
+            native_unit = self.native_unit_of_measurement
+            converted = (
+                native_unit is not None and self.unit_of_measurement != native_unit
+            )
+            if not math.isfinite(steps) or not (
+                converted or math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-9)
             ):
                 raise ServiceValidationError(
                     translation_domain=DOMAIN,
@@ -785,7 +526,7 @@ class StiebelEltronISGNumberEntity(StiebelEltronISGEntity, NumberEntity):
                         "step": str(step),
                     },
                 )
-            # Remove only floating-point noise from an accepted step value.
+            # Remove floating-point noise, or the remainder of a conversion.
             value = self.native_min_value + round(steps) * step
 
         async with self.coordinator.write_lock:

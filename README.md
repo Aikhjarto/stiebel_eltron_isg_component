@@ -116,7 +116,7 @@ on the first restart with the fix it starts from the registers again, lower by
 that amount, as a restart did before while the counter was ahead. Home
 Assistant subtracts a drop of up to 10 % from that hour's statistics, which
 removes the extra energy, and treats a larger drop as a counter reset, which
-keeps it.
+adds the entire new value to that hour.
 Restarting in the evening, once today's consumption exceeds yesterday's,
 avoids the drop. Wrong hours can be corrected under **Developer Tools →
 Statistics → Adjust sum**.
@@ -190,6 +190,38 @@ fault is reported only when the entity next changes to On; unknown and unavailab
 states do not trigger an alert. This is a convenience notification, not a substitute
 for the heat pump's own fault display.
 
+## Optional estimated instantaneous inverter COP
+
+WPMsystem offers two **experimental, disabled-by-default** diagnostic sensors:
+**Estimated water/inverter COP heating HP1** and **Estimated water/inverter COP
+hot water HP1**. Enable them only for a single-unit system using water in the
+heat-pump circuit. Glycol mixtures and cascades are not validated. The sensors
+may change or be removed in future releases if they prove unreliable.
+
+They estimate `0.06977 * flow_L_per_min * (supply_C - return_C) / inverter_kW`
+from existing HP1 temperatures and flow, IWS1 inverter input, and operating
+status. No additional Modbus reads or control writes are added. They require
+the compressor and exactly the requested heating/hot-water mode. Cooling,
+defrost, booster operation, invalid input, inverter power below 0.2 kW, and
+temperature differences at or below 0.2 K make the estimate unavailable. The
+difference is rounded to the registers' 0.1 K resolution before that check.
+Residual heat circulation with the compressor stopped is not assigned a COP.
+
+These thresholds avoid division near zero; they do not establish accuracy.
+The coefficient approximates liquid-water properties; temperatures and flow
+are not calibrated by this integration. Inverter input has 0.1 kW resolution,
+limiting accuracy at low power. Firmware fields can lag internally, producing
+transient estimates at starts and mode changes. External circulation-pump
+energy is not added. The inverter reading's boundary for internal auxiliaries,
+such as drain and oil-sump heaters, has not been independently verified.
+These sensors are **not a whole-system COP**.
+
+They complement the Servicewelt energy-window ratios for heating and hot
+water. They do not generate long-term statistics or change energy counters.
+No COP range is silently clipped. An energy-period COP requires corresponding
+heat and electricity integrals with defrost and gaps handled explicitly;
+averaging these instantaneous estimates is not an energy-period COP.
+
 ## Removing the integration
 
 1. Open **Settings → Devices & services**.
@@ -224,14 +256,14 @@ The integration cannot update ISG firmware. Firmware updates are handled
 through Stiebel Eltron support. It also cannot make a register writable when
 the connected controller or firmware exposes it as read-only.
 
-## Upcoming update: optional heating circuit 3
+## Upgrading to 2026.11
 
-The planned minimum is Home Assistant 2026.11.0 with the compatible shared Modbus backend.
-The update remains unreleased until Home Assistant 2026.11.0 is released; the minimum version will be checked against that release before publication.
+Release 2026.11 requires Home Assistant 2026.11.0 or newer.
 No reconfiguration is needed for a normal installation.
+Before updating, read [Energy and long-term statistics](#energy-and-long-term-statistics): the cumulative energy counters can drop once on the first restart with this release, and the power-consumption windows of WPMsystem, WPM 3 and LWZ R290 no longer have a state class.
 
-This update uses pystiebeleltron 0.10.1, which reads the heating circuit 3 registers as an optional block and books the midnight transfer of the cumulative energy counters once.
-If a controller rejects the start of a block, the library retries once from a lower address the controller answered in the same poll.
+This release uses pystiebeleltron 0.10.1, which reads the heating circuit 3 registers as an optional block and books the midnight transfer of the cumulative energy counters once.
+If a WPM controller or an LWZ R290 rejects the start of a block, the library retries once from a lower address the controller answered in the same poll, as long as the combined read stays within one Modbus request.
 Controllers that still reject this block complete setup instead of failing, and the heating circuit 3 temperature sensors stay unavailable.
 If a block that was read successfully is later rejected, even after the retry, polls fail and all entities of the integration are unavailable until the controller answers the block again. Reload the integration if this persists.
 

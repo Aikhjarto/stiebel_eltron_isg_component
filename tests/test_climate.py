@@ -14,7 +14,7 @@ from modbus_connection.mock import MockModbusConnection, WriteEvent
 from pystiebeleltron import UNAVAILABLE, ControllerModel
 from pystiebeleltron.wpm3i import Wpm3iStiebelEltronAPI
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.stiebel_eltron_isg import climate as climate_module
 from custom_components.stiebel_eltron_isg.climate import (
@@ -250,7 +250,7 @@ def test_unknown_operating_mode_is_not_shown_as_emergency(factory) -> None:
     assert entity.preset_mode is None
     assert entity.hvac_mode is None
     # Without the mode there is no way to tell which setpoint applies.
-    assert entity.target_temperature is None
+    assert entity.native_target_temperature is None
     # The entity stays reachable for the mode change that ends this state.
     assert entity.available is True
 
@@ -344,7 +344,12 @@ async def test_unknown_operating_mode_still_takes_a_mode_change_through_services
         ("humidity_modbus_register", [0, None, 47.9], 47),
         ("humidity_modbus_register", [0, None], None),
         ("actual_temperature_register", [0, None, 21.5], 21.5),
-        ("actual_temperature_register", [0, None], None),
+        ("actual_temperature_register", [None, -3.5, 21.5], -3.5),
+        # 0 °C is a real reading when no other sensor reports.
+        ("actual_temperature_register", [0, None], 0),
+        ("actual_temperature_register", [None, 0.0], 0),
+        ("actual_temperature_register", [None], None),
+        ("actual_temperature_register", [], None),
     ],
 )
 def test_climate_uses_the_first_nonzero_measurement(
@@ -352,7 +357,7 @@ def test_climate_uses_the_first_nonzero_measurement(
     values: list,
     expected,
 ) -> None:
-    """Fallback accessors ignore unavailable and zero-valued room sensors."""
+    """A zero-valued room sensor yields to a later one that reports."""
     entity = StiebelEltronISGClimateEntity.__new__(StiebelEltronISGClimateEntity)
     setattr(entity, attribute, [lambda api, value=value: value for value in values])
     entity.coordinator = make_coordinator(SimpleNamespace())
@@ -360,7 +365,7 @@ def test_climate_uses_the_first_nonzero_measurement(
     property_name = (
         "current_humidity"
         if attribute == "humidity_modbus_register"
-        else "current_temperature"
+        else "native_current_temperature"
     )
     assert getattr(entity, property_name) == expected
 
@@ -416,6 +421,48 @@ async def test_wpm_hvac_compares_raw_mode_not_mapped_auto_state() -> None:
     await entity.async_set_hvac_mode(HVACMode.AUTO)
 
     assert entity.coordinator.writes == [("system_parameters", "operating_mode", 2)]
+
+
+@pytest.mark.parametrize("operating_mode", [2, 3, ECO_MODE])
+async def test_wpm_turn_on_keeps_the_mode_that_is_running(operating_mode: int) -> None:
+    """turn_on on a running heat pump must not end eco or comfort operation."""
+    entity = _make_wpm_climate(operating_mode=operating_mode)
+
+    await entity.async_turn_on()
+
+    assert entity.coordinator.writes == []
+
+
+@pytest.mark.parametrize("operating_mode", [0, 1, 5, None])
+async def test_wpm_turn_on_starts_program_operation(operating_mode: int | None) -> None:
+    """Emergency, standby, OFF and an unknown mode are left for program."""
+    entity = _make_wpm_climate(operating_mode=operating_mode)
+
+    await entity.async_turn_on()
+
+    assert entity.coordinator.writes == [("system_parameters", "operating_mode", 2)]
+
+
+@pytest.mark.parametrize("operating_mode", [11, 3, ECO_MODE, 14])
+async def test_lwz_turn_on_keeps_the_mode_that_is_running(operating_mode: int) -> None:
+    """turn_on on a running unit keeps eco, comfort and manual operation."""
+    entity = _make_lwz_climate(operating_mode=operating_mode)
+
+    await entity.async_turn_on()
+
+    assert entity.coordinator.writes == []
+
+
+@pytest.mark.parametrize("operating_mode", [0, 1, 5, None])
+async def test_lwz_turn_on_starts_automatic_operation(
+    operating_mode: int | None,
+) -> None:
+    """turn_on selects automatic, not HEAT, which is the manual mode."""
+    entity = _make_lwz_climate(operating_mode=operating_mode)
+
+    await entity.async_turn_on()
+
+    assert entity.coordinator.writes == [("system_parameters", "operating_mode", 11)]
 
 
 async def test_lwz_hvac_and_preset_mapping() -> None:
@@ -570,7 +617,7 @@ async def test_climate_shows_written_target_before_the_next_poll() -> None:
     assert entity.coordinator.writes == [
         ("system_parameters", "room_temperature_day_hk1", 22.5)
     ]
-    assert entity.target_temperature == 22.5
+    assert entity.native_target_temperature == 22.5
     assert entity.published_states == 1
 
 
@@ -594,7 +641,7 @@ async def test_climate_writes_when_target_is_unknown() -> None:
     assert entity.coordinator.writes == [
         ("system_parameters", "room_temperature_day_hk1", 21.0)
     ]
-    assert entity.target_temperature == 21.0
+    assert entity.native_target_temperature == 21.0
     assert entity.published_states == 1
 
 
@@ -620,7 +667,7 @@ async def test_climate_does_not_assume_a_target_when_the_write_fails() -> None:
     with pytest.raises(RuntimeError, match="write failed"):
         await entity.async_set_temperature(temperature=22.5)
 
-    assert entity.target_temperature == 21.0
+    assert entity.native_target_temperature == 21.0
 
 
 async def test_climate_returns_to_the_device_value_once_polled() -> None:
@@ -633,11 +680,11 @@ async def test_climate_returns_to_the_device_value_once_polled() -> None:
     # This poll was in flight during the write and may have read the old
     # registers, so the written target still stands afterwards.
     await poll(entity.coordinator, during=write_while_polling)
-    assert entity.target_temperature == 22.5
+    assert entity.native_target_temperature == 22.5
 
     await poll(entity.coordinator)
 
-    assert entity.target_temperature == 21.0
+    assert entity.native_target_temperature == 21.0
 
 
 async def test_climate_keeps_the_written_target_when_refresh_fails() -> None:
@@ -647,7 +694,7 @@ async def test_climate_keeps_the_written_target_when_refresh_fails() -> None:
 
     await poll(entity.coordinator, success=False)
 
-    assert entity.target_temperature == 22.5
+    assert entity.native_target_temperature == 22.5
 
 
 async def test_climate_drops_the_written_target_when_the_mode_makes_it_stale() -> None:
@@ -659,7 +706,7 @@ async def test_climate_drops_the_written_target_when_the_mode_makes_it_stale() -
     # the assumed value belongs to the comfort field.
     entity.coordinator._api.system_parameters.operating_mode = ECO_MODE
 
-    assert entity.target_temperature == 18.0
+    assert entity.native_target_temperature == 18.0
 
 
 async def test_climate_keeps_the_written_target_when_the_fan_stage_changes() -> None:
@@ -669,7 +716,7 @@ async def test_climate_keeps_the_written_target_when_the_fan_stage_changes() -> 
 
     await entity.async_set_fan_mode(FAN_LOW)
 
-    assert entity.target_temperature == 22.5
+    assert entity.native_target_temperature == 22.5
 
 
 async def test_climate_keeps_the_written_target_between_non_eco_modes() -> None:
@@ -679,4 +726,38 @@ async def test_climate_keeps_the_written_target_between_non_eco_modes() -> None:
 
     entity.coordinator._api.system_parameters.operating_mode = 2
 
-    assert entity.target_temperature == 22.5
+    assert entity.native_target_temperature == 22.5
+
+
+async def test_set_temperature_without_mode_keeps_the_mode() -> None:
+    """A plain temperature goes to the setpoint of the mode that is running."""
+    entity = _make_wpm_climate(operating_mode=4)
+
+    await entity.async_set_temperature(temperature=19.0)
+
+    assert entity.coordinator.writes == [
+        ("system_parameters", "eco_temperature_hk_1", 19.0)
+    ]
+
+
+async def test_set_temperature_with_the_running_mode_writes_no_mode() -> None:
+    """The raw mode is compared, so the mode that is running is not rewritten."""
+    entity = _make_wpm_climate(operating_mode=5)
+
+    await entity.async_set_temperature(temperature=22.0, hvac_mode=HVACMode.OFF)
+
+    assert entity.coordinator.writes == [
+        ("system_parameters", "comfort_temperature_hk_1", 22.0)
+    ]
+
+
+async def test_set_temperature_with_mode_writes_mode_then_its_setpoint() -> None:
+    """Leaving eco through the call moves the write to the comfort setpoint."""
+    entity = _make_wpm_climate(operating_mode=4)
+
+    await entity.async_set_temperature(temperature=22.0, hvac_mode=HVACMode.AUTO)
+
+    assert entity.coordinator.writes == [
+        ("system_parameters", "operating_mode", 2),
+        ("system_parameters", "comfort_temperature_hk_1", 22.0),
+    ]

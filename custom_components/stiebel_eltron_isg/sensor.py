@@ -1,7 +1,8 @@
 """Sensor platform for stiebel_eltron_isg."""
 
 from dataclasses import dataclass, replace
-from math import isfinite
+from math import isclose, isfinite
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -93,6 +94,8 @@ from .const import (
     EFFICIENCY_HEATING_13_24_M,
     ELECTRICAL_BOOSTER_HEATING,
     ELECTRICAL_BOOSTER_HEATING_WATER,
+    EXHAUST_AIR_FAN_CONTROL,
+    EXHAUST_AIR_FLOW_RATE,
     EXTRACT_AIR_ACTUAL_FAN_SPEED,
     EXTRACT_AIR_DEW_POINT,
     EXTRACT_AIR_HUMIDITY,
@@ -118,6 +121,7 @@ from .const import (
     NHZ_1_RUNTIME,
     NHZ_2_RUNTIME,
     OUTDOOR_TEMPERATURE,
+    OUTSIDE_AIR_TEMPERATURE,
     PRODUCED_COOLING_TOTAL,
     PRODUCED_ELECTRICAL_BOOSTER_HEATING_TOTAL,
     PRODUCED_ELECTRICAL_BOOSTER_WATER_HEATING_TOTAL,
@@ -151,6 +155,9 @@ from .const import (
     SOLAR_RUNTIME,
     SOURCE_PRESSURE,
     SOURCE_TEMPERATURE,
+    SUPPLY_AIR_FAN_CONTROL,
+    SUPPLY_AIR_FLOW_RATE,
+    SUPPLY_AIR_TEMPERATURE,
     TARGET_ROOM_TEMPERATURE_HK1,
     TARGET_ROOM_TEMPERATURE_HK2,
     TARGET_ROOM_TEMPERATURE_HK3,
@@ -179,7 +186,8 @@ from .coordinator import (
     StiebelEltronConfigEntry,
     StiebelEltronDataCoordinator,
 )
-from .entity import StiebelEltronISGEntity, ValueAccessor
+from .entity import StiebelEltronISGEntity, ValueAccessor, async_add_when_served
+from .estimated_cop import estimated_water_inverter_cop
 
 PARALLEL_UPDATES = 1
 
@@ -222,14 +230,14 @@ def create_energy_entity_description(
     )
 
 
-def create_power_consumption_entity_description(
+def create_energy_window_entity_description(
     key: str,
     modbus_register: ValueAccessor,
     native_unit: UnitOfEnergy = UnitOfEnergy.KILO_WATT_HOUR,
 ) -> StiebelEltronSensorEntityDescription:
-    """Create a sensor for one Servicewelt "POWER CONSUMPTION" window.
+    """Create a sensor for one Servicewelt consumption or heat-quantity window.
 
-    Like the heat windows below, these carry no state class. Whether a window
+    These carry no state class. Whether a window
     rolls continuously or resets is not established, and no state class fits a
     rolling sum: ``TOTAL`` would record the net change of the window, so the
     energy that drops out of it counts negative, and ``TOTAL_INCREASING``
@@ -242,22 +250,6 @@ def create_power_consumption_entity_description(
     ``native_unit`` explicitly, while the 12-month windows are kWh and use the
     default.
     """
-    return StiebelEltronSensorEntityDescription(
-        key=key,
-        translation_key=key,
-        native_unit_of_measurement=native_unit,
-        state_class=None,
-        device_class=SensorDeviceClass.ENERGY,
-        modbus_register=modbus_register,
-    )
-
-
-def create_heat_window_entity_description(
-    key: str,
-    modbus_register: ValueAccessor,
-    native_unit: UnitOfEnergy = UnitOfEnergy.KILO_WATT_HOUR,
-) -> StiebelEltronSensorEntityDescription:
-    """Create a heat-window sensor without cumulative statistics."""
     return StiebelEltronSensorEntityDescription(
         key=key,
         translation_key=key,
@@ -531,26 +523,10 @@ WPM_3I_SYSTEM_VALUES_SENSOR_TYPES = [
     ),
 ]
 
+# Everything a WPM 3i serves is served identically by the other WPM
+# controllers, so their list extends it instead of repeating the entries.
 SYSTEM_VALUES_SENSOR_TYPES = [
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE,
-        lambda api: api.system_values.actual_temperature_fe7,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE,
-        lambda api: api.system_values.set_temperature_fe7,
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_FEK,
-        lambda api: api.system_values.actual_temperature_fek,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_FEK,
-        lambda api: api.system_values.set_temperature_fek,
-    ),
-    create_humidity_entity_description(
-        ACTUAL_HUMIDITY, lambda api: api.system_values.relative_humidity
-    ),
+    *WPM_3I_SYSTEM_VALUES_SENSOR_TYPES,
     create_humidity_entity_description(
         ACTUAL_HUMIDITY_HK1,
         lambda api: api.system_values.room_temperatures[0].relative_humidity,
@@ -576,10 +552,6 @@ SYSTEM_VALUES_SENSOR_TYPES = [
         )
     ),
     create_temperature_entity_description(
-        DEWPOINT_TEMPERATURE,
-        lambda api: api.system_values.dew_point_temperature,
-    ),
-    create_temperature_entity_description(
         DEWPOINT_TEMPERATURE_HK1,
         lambda api: api.system_values.room_temperatures[0].dew_point_temperature,
     ),
@@ -603,26 +575,6 @@ SYSTEM_VALUES_SENSOR_TYPES = [
             lambda api: api.system_values.room_temperatures[4].dew_point_temperature,
         )
     ),
-    create_temperature_entity_description(
-        OUTDOOR_TEMPERATURE,
-        lambda api: api.system_values.outside_temperature,
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_HK1,
-        lambda api: api.system_values.actual_temperature_hk_1,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_HK1,
-        lambda api: api.system_values.set_temperature_hk_1,
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_HK2,
-        lambda api: api.system_values.actual_temperature_hk_2,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_HK2,
-        lambda api: api.system_values.set_temperature_hk_2,
-    ),
     # HK3 is an optional component: controllers that reject it stay set up.
     create_temperature_entity_description(
         ACTUAL_TEMPERATURE_HK3,
@@ -631,22 +583,6 @@ SYSTEM_VALUES_SENSOR_TYPES = [
     create_temperature_entity_description(
         TARGET_TEMPERATURE_HK3,
         lambda api: api.extended_system_values.set_temperature_hk_3,
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_COOLING_FANCOIL,
-        lambda api: api.system_values.actual_temperature_fan,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_COOLING_FANCOIL,
-        lambda api: api.system_values.set_temperature_fan,
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_COOLING_SURFACE,
-        lambda api: api.system_values.actual_temperature_area,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_COOLING_SURFACE,
-        lambda api: api.system_values.set_temperature_area,
     ),
     create_temperature_entity_description(
         SOLAR_CYLINDER_TEMPERATURE,
@@ -705,69 +641,8 @@ SYSTEM_VALUES_SENSOR_TYPES = [
         )
     ),
     create_temperature_entity_description(
-        FLOW_TEMPERATURE_WP,
-        lambda api: api.system_values.actual_flow_temperature_wp,
-    ),
-    create_temperature_entity_description(
-        FLOW_TEMPERATURE_NHZ,
-        lambda api: api.system_values.actual_flow_temperature_nhz,
-    ),
-    create_temperature_entity_description(
-        FLOW_TEMPERATURE,
-        lambda api: api.system_values.actual_flow_temperature,
-    ),
-    create_temperature_entity_description(
-        RETURN_TEMPERATURE,
-        lambda api: api.system_values.actual_return_temperature,
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_BUFFER,
-        lambda api: api.system_values.actual_buffer_temperature,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_BUFFER,
-        lambda api: api.system_values.set_buffer_temperature,
-    ),
-    create_pressure_entity_description(
-        HEATER_PRESSURE,
-        lambda api: api.system_values.heating_pressure,
-    ),
-    create_volume_stream_entity_description(
-        VOLUME_STREAM, lambda api: api.system_values.flow_rate
-    ),
-    create_temperature_entity_description(
-        ACTUAL_TEMPERATURE_WATER,
-        lambda api: api.system_values.actual_temperature_dhw,
-    ),
-    create_temperature_entity_description(
-        TARGET_TEMPERATURE_WATER,
-        lambda api: api.system_values.set_temperature_dhw,
-    ),
-    create_temperature_entity_description(
         SOLAR_COLLECTOR_TEMPERATURE,
         lambda api: api.system_values.collector_temperature,
-    ),
-    create_temperature_entity_description(
-        SOURCE_TEMPERATURE,
-        lambda api: api.system_values.source_temperature,
-    ),
-    create_temperature_entity_description(
-        MIN_SOURCE_TEMPERATURE,
-        lambda api: api.system_values.min_source_temperature,
-    ),
-    create_pressure_entity_description(
-        SOURCE_PRESSURE,
-        lambda api: api.system_values.source_pressure,
-    ),
-    create_temperature_entity_description(
-        HOT_GAS_TEMPERATURE,
-        lambda api: api.system_values.hot_gas_temperature,
-    ),
-    create_pressure_entity_description(
-        HIGH_PRESSURE, lambda api: api.system_values.high_pressure
-    ),
-    create_pressure_entity_description(
-        LOW_PRESSURE, lambda api: api.system_values.low_pressure
     ),
     create_temperature_entity_description(
         RETURN_TEMPERATURE_WP1,
@@ -816,12 +691,6 @@ SYSTEM_VALUES_SENSOR_TYPES = [
     create_volume_stream_entity_description(
         VOLUME_STREAM_WP2,
         lambda api: api.system_values.heat_pumps[1].wp_water_flow_rate,
-    ),
-    StiebelEltronSensorEntityDescription(
-        key=ACTIVE_ERROR,
-        translation_key=ACTIVE_ERROR,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        modbus_register=lambda api: api.system_state.active_error,
     ),
 ]
 
@@ -1132,6 +1001,24 @@ LWZ_ENERGY_DAILY_SENSOR_TYPES = [
 ]
 
 
+def _lwz_compressor_speed(api: Any) -> float | int | None:
+    """Return the LWZ compressor speed in whole Hz.
+
+    The manual gives register 32 data type 2, so pystiebeleltron 0.10.1 scales
+    it by 0.1, but a THZ 5.5 eco and a THZ 5.5 cool both show the raw value on
+    the ISG (#536, #784). The value is only corrected while the library still
+    declares that 0.1 scale, so a library that reads whole Hz is passed through
+    unchanged. Drop this once the minimum library version reads whole Hz.
+    """
+    value = api.system_values.compressor_speed
+    if not isinstance(value, (int, float)):
+        return None
+    field = getattr(type(api.system_values), "compressor_speed", None)
+    if isclose(getattr(field, "scale", 1), 0.1):
+        return round(value * 10)
+    return value
+
+
 LWZ_COMPRESSOR_SENSOR_TYPES = [
     StiebelEltronSensorEntityDescription(
         key=COMPRESSOR_STARTS,
@@ -1144,7 +1031,7 @@ LWZ_COMPRESSOR_SENSOR_TYPES = [
         native_unit_of_measurement=UnitOfFrequency.HERTZ,
         device_class=SensorDeviceClass.FREQUENCY,
         state_class=SensorStateClass.MEASUREMENT,
-        modbus_register=lambda api: api.system_values.compressor_speed,
+        modbus_register=_lwz_compressor_speed,
     ),
     create_runtime_entity_description(
         COMPRESSOR_HEATING,
@@ -1243,42 +1130,42 @@ WPM_COMPRESSOR_SENSOR_TYPES = [
 # 24 h windows; the neighbouring amount-of-heat block declares Wh for its 24 h
 # entry with the same arithmetic.
 WPM_POWER_CONSUMPTION_SENSOR_TYPES = [
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_HEATING_LAST_24H,
         lambda api: api.extended_energy_data.heating_24h,
         UnitOfEnergy.WATT_HOUR,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_HEATING_12M,
         lambda api: api.extended_energy_data.heating_12m,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_HEATING_PREV_12M,
         lambda api: api.extended_energy_data.heating_13_24,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_COOLING_LAST_24H,
         lambda api: api.extended_energy_data.cooling_24h,
         UnitOfEnergy.WATT_HOUR,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_COOLING_12M,
         lambda api: api.extended_energy_data.cooling_12m,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_COOLING_PREV_12M,
         lambda api: api.extended_energy_data.cooling_13_24,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_WATER_HEATING_LAST_24H,
         lambda api: api.extended_energy_data.dhw_24h,
         UnitOfEnergy.WATT_HOUR,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_WATER_HEATING_12M,
         lambda api: api.extended_energy_data.dhw_12m,
     ),
-    create_power_consumption_entity_description(
+    create_energy_window_entity_description(
         CONSUMED_WATER_HEATING_PREV_12M,
         lambda api: api.extended_energy_data.dhw_13_24,
     ),
@@ -1289,42 +1176,42 @@ WPM_POWER_CONSUMPTION_SENSOR_TYPES = [
 # Window decreases must not become negative energy in long-term sums,
 # so these new sensors have no state class.
 WPM_AMOUNT_OF_HEAT_SENSOR_TYPES = [
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         PRODUCED_HEATING_LAST_24H,
         lambda api: api.extended_energy_data.amount_of_heat_heating_1_24_h,
         UnitOfEnergy.WATT_HOUR,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         PRODUCED_HEATING_12M,
         lambda api: api.extended_energy_data.amount_of_heat_heating_1_12,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         PRODUCED_HEATING_PREV_12M,
         lambda api: api.extended_energy_data.amount_of_heat_heating_13_24,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         COOLING_ENERGY_LAST_24H,
         lambda api: api.extended_energy_data.amount_of_heat_cooling_1_24_h,
         UnitOfEnergy.WATT_HOUR,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         COOLING_ENERGY_12M,
         lambda api: api.extended_energy_data.amount_of_heat_cooling_1_12_m,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         COOLING_ENERGY_PREV_12M,
         lambda api: api.extended_energy_data.amount_of_heat_cooling_13_24,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         PRODUCED_WATER_HEATING_LAST_24H,
         lambda api: api.extended_energy_data.amount_of_heat_dhw_1_24_h__wh_wh,
         UnitOfEnergy.WATT_HOUR,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         PRODUCED_WATER_HEATING_12M,
         lambda api: api.extended_energy_data.amount_of_heat_dhw_1_12_m,
     ),
-    create_heat_window_entity_description(
+    create_energy_window_entity_description(
         PRODUCED_WATER_HEATING_PREV_12M,
         lambda api: api.extended_energy_data.amount_of_heat_dhw_13_24_m,
     ),
@@ -1519,6 +1406,60 @@ WPMSYSTEM_HEATING_CIRCUIT_4_5_FLOW_SENSOR_TYPES = [
 ]
 
 
+THZ_VENTILATION_SENSOR_TYPES = [
+    create_temperature_entity_description(
+        EXTRACT_AIR_TEMPERATURE,
+        lambda api: api.ventilation_values.extract_air_temperature,
+    ),
+    create_humidity_entity_description(
+        EXTRACT_AIR_HUMIDITY,
+        lambda api: api.ventilation_values.extract_air_humidity,
+    ),
+    create_temperature_entity_description(
+        EXTRACT_AIR_DEW_POINT,
+        lambda api: api.ventilation_values.extract_air_dew_point,
+    ),
+    create_temperature_entity_description(
+        OUTSIDE_AIR_TEMPERATURE,
+        lambda api: api.ventilation_values.outside_air_temperature,
+    ),
+    create_temperature_entity_description(
+        SUPPLY_AIR_TEMPERATURE,
+        lambda api: api.ventilation_values.supply_air_temperature,
+    ),
+    StiebelEltronSensorEntityDescription(
+        key=SUPPLY_AIR_FLOW_RATE,
+        translation_key=SUPPLY_AIR_FLOW_RATE,
+        native_unit_of_measurement=UnitOfVolumeFlowRate.CUBIC_METERS_PER_HOUR,
+        device_class=SensorDeviceClass.VOLUME_FLOW_RATE,
+        state_class=SensorStateClass.MEASUREMENT,
+        modbus_register=lambda api: api.ventilation_values.supply_air_flow,
+    ),
+    StiebelEltronSensorEntityDescription(
+        key=EXHAUST_AIR_FLOW_RATE,
+        translation_key=EXHAUST_AIR_FLOW_RATE,
+        native_unit_of_measurement=UnitOfVolumeFlowRate.CUBIC_METERS_PER_HOUR,
+        device_class=SensorDeviceClass.VOLUME_FLOW_RATE,
+        state_class=SensorStateClass.MEASUREMENT,
+        modbus_register=lambda api: api.ventilation_values.exhaust_air_flow,
+    ),
+    StiebelEltronSensorEntityDescription(
+        key=SUPPLY_AIR_FAN_CONTROL,
+        translation_key=SUPPLY_AIR_FAN_CONTROL,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        modbus_register=lambda api: api.ventilation_values.supply_fan_control,
+    ),
+    StiebelEltronSensorEntityDescription(
+        key=EXHAUST_AIR_FAN_CONTROL,
+        translation_key=EXHAUST_AIR_FAN_CONTROL,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        modbus_register=lambda api: api.ventilation_values.exhaust_fan_control,
+    ),
+]
+
+
 WPM_3I_SENSOR_TYPES = (
     WPM_3I_SYSTEM_VALUES_SENSOR_TYPES
     + ENERGYMANAGEMENT_SENSOR_TYPES
@@ -1544,6 +1485,27 @@ WPM_SENSOR_TYPES = (
 # limited to WPMsystem; WPM 3 and LWZ_R290 keep their existing entity surface
 # until equivalent measurements exist.
 WPMSYSTEM_SENSOR_TYPES = WPM_BASE_SENSOR_TYPES + WPM_POWER_CONSUMPTION_SENSOR_TYPES
+
+# An opt-in estimate for water circuits on a single-unit WPMsystem. It is
+# separate from the device's energy windows and intentionally creates no LTS.
+WPMSYSTEM_ESTIMATED_COP_SENSOR_TYPES = [
+    StiebelEltronSensorEntityDescription(
+        key="estimated_water_inverter_cop_heating_hp_1",
+        translation_key="estimated_water_inverter_cop_heating_hp_1",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        state_class=None,
+        modbus_register=lambda api: estimated_water_inverter_cop(api, "heating"),
+    ),
+    StiebelEltronSensorEntityDescription(
+        key="estimated_water_inverter_cop_dhw_hp_1",
+        translation_key="estimated_water_inverter_cop_dhw_hp_1",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        state_class=None,
+        modbus_register=lambda api: estimated_water_inverter_cop(api, "dhw"),
+    ),
+]
 
 LWZ_SENSOR_TYPES = (
     LWZ_SYSTEM_VALUES_SENSOR_TYPES
@@ -1586,6 +1548,7 @@ async def async_setup_entry(
                 + WPMSYSTEM_DHW_EFFICIENCY_SENSOR_TYPES
                 + WPMSYSTEM_RUNTIME_SENSOR_TYPES
                 + WPMSYSTEM_HEATING_CIRCUIT_4_5_FLOW_SENSOR_TYPES
+                + WPMSYSTEM_ESTIMATED_COP_SENSOR_TYPES
             )
     else:
         descriptions = LWZ_SENSOR_TYPES + LWZ_ENERGY_DAILY_SENSOR_TYPES
@@ -1594,6 +1557,21 @@ async def async_setup_entry(
         StiebelEltronISGSensor(coordinator, entry, description)
         for description in descriptions
     ])
+    if model is ControllerModel.LWZ_R290:
+        # Only the THZ 7.1 (LWZ_R290) is confirmed on hardware.
+        async_add_when_served(
+            entry,
+            "ventilation_values",
+            THZ_VENTILATION_SENSOR_TYPES,
+            lambda description: StiebelEltronISGSensor(coordinator, entry, description),
+            async_add_devices,
+        )
+
+
+def _fault_status(api: Any) -> bool | None:
+    """Return whether the controller reports a fault, next to the active error."""
+    status: bool | None = api.system_state.fault_status
+    return status
 
 
 class StiebelEltronISGSensor(StiebelEltronISGEntity, SensorEntity):
@@ -1611,14 +1589,30 @@ class StiebelEltronISGSensor(StiebelEltronISGEntity, SensorEntity):
         self.modbus_register = description.modbus_register
 
     @property
+    def available(self) -> bool:
+        """Return True if entity is available.
+
+        Some controllers answer the error register with the unavailable marker
+        while their error list is empty (#25), which the library decodes to
+        None. For this sensor that is a state, not a missing value. The
+        register sits in a block every WPM serves and every poll reads, so a
+        successful poll is all it takes for the answer to be current.
+        """
+        if self.entity_description.key == ACTIVE_ERROR:
+            return self.coordinator.last_update_success
+        return super().available
+
+    @property
     def native_value(self) -> str | float | None:
         """Return the state of the sensor."""
         if self.entity_description.key == ACTIVE_ERROR:
-            error_raw = self.coordinator.get_value(self.modbus_register)
-            if error_raw is None:
-                return None
-            error = int(error_raw)
-            if error in (32768, 0):
+            error = self.coordinator.get_value(self.modbus_register)
+            # The library reports the unavailable marker as None. 32768 is that
+            # marker undecoded, should a library release pass it through.
+            if error is None or int(error) in (32768, 0):
+                # A fault without an error number is not "no error".
+                if self.coordinator.get_value(_fault_status):
+                    return None
                 return "no error"
-            return f"error {error}"
+            return f"error {int(error)}"
         return self.coordinator.get_value(self.modbus_register)
