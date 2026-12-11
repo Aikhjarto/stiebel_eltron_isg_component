@@ -27,6 +27,7 @@ from pystiebeleltron import (
 )
 
 from .const import DEFAULT_PORT, DOMAIN, UNIT_ID
+from .coordinator import CONTROLLER_FAMILIES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,6 +40,15 @@ STEP_USER_DATA_SCHEMA = probatio.Schema({
         probatio.Coerce(int),
     ),
 })
+
+
+def _strip_host(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Return the form input with whitespace around the host removed.
+
+    A space pasted along with the address would make the connection fail, or
+    end up in the entry and in the duplicate check.
+    """
+    return {**user_input, CONF_HOST: user_input[CONF_HOST].strip()}
 
 
 @dataclass(frozen=True)
@@ -59,7 +69,7 @@ async def check_controller_model(
             ModbusTcpParams(host=host, port=port),
             UNIT_ID,
         ) as unit:
-            await get_controller_model(unit)
+            model = await get_controller_model(unit)
     except UnknownControllerModelError as exception:
         _LOGGER.debug("Unsupported controller model %s", exception.model_id)
         return ControllerCheckResult(
@@ -80,6 +90,14 @@ async def check_controller_model(
     except Exception:
         _LOGGER.exception("Unexpected exception")
         return ControllerCheckResult("unknown")
+    if model not in CONTROLLER_FAMILIES:
+        # The library knows the model, this integration does not yet. Setup
+        # would refuse it, so do not create an entry that cannot load.
+        _LOGGER.debug("Controller model %s has no register layout", model)
+        return ControllerCheckResult(
+            "unsupported_controller",
+            {"model_id": str(model.value)},
+        )
     return ControllerCheckResult()
 
 
@@ -162,6 +180,7 @@ class StiebelEltronConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         description_placeholders: dict[str, str] | None = None
         if user_input is not None:
+            user_input = _strip_host(user_input)
             self._abort_if_host_port_configured(
                 user_input[CONF_HOST], user_input[CONF_PORT]
             )
@@ -192,6 +211,7 @@ class StiebelEltronConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         description_placeholders: dict[str, str] | None = None
         if user_input is not None:
+            user_input = _strip_host(user_input)
             self._abort_if_host_port_configured(
                 user_input[CONF_HOST], user_input[CONF_PORT]
             )

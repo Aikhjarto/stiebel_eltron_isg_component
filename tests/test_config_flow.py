@@ -1,6 +1,6 @@
 """Test the STIEBEL ELTRON config flow."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from homeassistant.components.modbus import async_get_temporary_unit
 from homeassistant.config_entries import SOURCE_DHCP, SOURCE_RECONFIGURE, SOURCE_USER
@@ -19,6 +19,7 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.stiebel_eltron_isg.const import DOMAIN, UNIT_ID
+from custom_components.stiebel_eltron_isg.coordinator import CONTROLLER_FAMILIES
 
 USER_INPUT = {CONF_HOST: "1.1.1.1", CONF_PORT: 502}
 RECONFIGURE_INPUT = {CONF_HOST: "2.2.2.2", CONF_PORT: 502}
@@ -55,6 +56,70 @@ async def test_full_flow(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Stiebel Eltron"
     assert result["data"] == USER_INPUT
+
+
+async def test_user_flow_strips_the_host(
+    hass: HomeAssistant, mock_modbus_connection_class: MagicMock
+) -> None:
+    """The controller check and the entry get the host without whitespace."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: " 1.1.1.1 ", CONF_PORT: 502}
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == USER_INPUT
+    # The controller check and the setup of the new entry both connect.
+    assert {call.args for call in mock_modbus_connection_class.call_args_list} == {
+        (ModbusTcpParams(host="1.1.1.1", port=502),)
+    }
+
+
+async def test_user_flow_with_padded_host_is_a_duplicate(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """The duplicate check compares the stripped host."""
+    mock_config_entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {**mock_config_entry.data, CONF_HOST: f"{mock_config_entry.data[CONF_HOST]} "},
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_reconfigure_flow_strips_the_host(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_modbus_connection_class: MagicMock,
+) -> None:
+    """The controller check and the entry get the host without whitespace."""
+    mock_config_entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_RECONFIGURE, "entry_id": mock_config_entry.entry_id},
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: "\t2.2.2.2 ", CONF_PORT: 502}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert mock_config_entry.data[CONF_HOST] == "2.2.2.2"
+    # The controller check and the reload of the entry both connect.
+    assert {call.args for call in mock_modbus_connection_class.call_args_list} == {
+        (ModbusTcpParams(host="2.2.2.2", port=502),)
+    }
+
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
 
 
 @pytest.mark.parametrize(
@@ -182,6 +247,44 @@ async def test_form_reports_unsupported_controller(
     )
 
     mock_get_controller_model.side_effect = None
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], USER_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_form_reports_model_without_register_layout(
+    hass: HomeAssistant,
+    mock_get_controller_model: MagicMock,
+) -> None:
+    """A model the library knows but this integration does not is refused.
+
+    Setup would fail for it with a repair, so the flow must not create an
+    entry for it.
+    """
+    mock_get_controller_model.return_value = ControllerModel.LWZ
+    families = {
+        model: family
+        for model, family in CONTROLLER_FAMILIES.items()
+        if model is not ControllerModel.LWZ
+    }
+
+    with patch.dict(CONTROLLER_FAMILIES, families, clear=True):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], USER_INPUT
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "unsupported_controller"}
+    assert result["description_placeholders"] == {
+        "model_id": str(ControllerModel.LWZ.value)
+    }
+    assert hass.config_entries.async_entries(DOMAIN) == []
+
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], USER_INPUT
     )

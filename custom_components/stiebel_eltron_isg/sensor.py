@@ -1,7 +1,7 @@
 """Sensor platform for stiebel_eltron_isg."""
 
 from dataclasses import dataclass, replace
-from math import isclose, isfinite
+from math import isfinite
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -94,6 +94,8 @@ from .const import (
     EFFICIENCY_HEATING_13_24_M,
     ELECTRICAL_BOOSTER_HEATING,
     ELECTRICAL_BOOSTER_HEATING_WATER,
+    ESTIMATED_WATER_INVERTER_COP_DHW_HP_1,
+    ESTIMATED_WATER_INVERTER_COP_HEATING_HP_1,
     EXHAUST_AIR_FAN_CONTROL,
     EXHAUST_AIR_FLOW_RATE,
     EXTRACT_AIR_ACTUAL_FAN_SPEED,
@@ -188,6 +190,7 @@ from .coordinator import (
 )
 from .entity import StiebelEltronISGEntity, ValueAccessor, async_add_when_served
 from .estimated_cop import estimated_water_inverter_cop
+from .values import is_finite_number
 
 PARALLEL_UPDATES = 1
 
@@ -216,16 +219,14 @@ def create_temperature_entity_description(
 def create_energy_entity_description(
     key: str,
     modbus_register: ValueAccessor,
-    visible_default: bool = True,
 ) -> StiebelEltronSensorEntityDescription:
-    """Create an entry description for a energy sensor."""
+    """Create an entry description for an energy sensor."""
     return StiebelEltronSensorEntityDescription(
         key=key,
         translation_key=key,
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         state_class=SensorStateClass.TOTAL_INCREASING,
         device_class=SensorDeviceClass.ENERGY,
-        entity_registry_visible_default=visible_default,
         modbus_register=modbus_register,
     )
 
@@ -287,13 +288,9 @@ def window_efficiency(
 ) -> float | None:
     """Calculate a heat/electricity ratio only from two valid values for one window."""
     if (
-        isinstance(heat, bool)
-        or not isinstance(heat, (int, float))
-        or not isfinite(heat)
+        not is_finite_number(heat)
         or heat < 0
-        or isinstance(electricity, bool)
-        or not isinstance(electricity, (int, float))
-        or not isfinite(electricity)
+        or not is_finite_number(electricity)
         or electricity <= 0
     ):
         return None
@@ -1001,24 +998,6 @@ LWZ_ENERGY_DAILY_SENSOR_TYPES = [
 ]
 
 
-def _lwz_compressor_speed(api: Any) -> float | int | None:
-    """Return the LWZ compressor speed in whole Hz.
-
-    The manual gives register 32 data type 2, so pystiebeleltron 0.10.1 scales
-    it by 0.1, but a THZ 5.5 eco and a THZ 5.5 cool both show the raw value on
-    the ISG (#536, #784). The value is only corrected while the library still
-    declares that 0.1 scale, so a library that reads whole Hz is passed through
-    unchanged. Drop this once the minimum library version reads whole Hz.
-    """
-    value = api.system_values.compressor_speed
-    if not isinstance(value, (int, float)):
-        return None
-    field = getattr(type(api.system_values), "compressor_speed", None)
-    if isclose(getattr(field, "scale", 1), 0.1):
-        return round(value * 10)
-    return value
-
-
 LWZ_COMPRESSOR_SENSOR_TYPES = [
     StiebelEltronSensorEntityDescription(
         key=COMPRESSOR_STARTS,
@@ -1031,7 +1010,7 @@ LWZ_COMPRESSOR_SENSOR_TYPES = [
         native_unit_of_measurement=UnitOfFrequency.HERTZ,
         device_class=SensorDeviceClass.FREQUENCY,
         state_class=SensorStateClass.MEASUREMENT,
-        modbus_register=_lwz_compressor_speed,
+        modbus_register=lambda api: api.system_values.compressor_speed,
     ),
     create_runtime_entity_description(
         COMPRESSOR_HEATING,
@@ -1373,36 +1352,31 @@ WPMSYSTEM_COOLING_SENSOR_TYPES = [
 ]
 
 
-def heating_circuit_4_5_flow(field: str) -> ValueAccessor:
-    """Return an accessor for a flow temperature of heating circuit 4 or 5.
-
-    pystiebeleltron reads input registers 612-615 in their own optional block,
-    because they are not in the Modbus manual. A library release without that
-    block has no such attribute; the sensor then reads no value instead of
-    failing the update. A wrong field name still raises.
-    """
-
-    def read(api: object) -> int | float | None:
-        block = getattr(api, "heating_circuit_4_5_values", None)
-        return None if block is None else getattr(block, field)
-
-    return read
-
-
-# Flow temperatures of heating circuits 4 and 5 (WPE extension module). Verified
-# on a WPMsystem against the ISG page INFO > SYSTEM > HEATING (ACTUAL TEMPERATURE
-# and SET TEMPERATURE HK 4/5). Like the room sensors of these circuits they are
-# disabled by default, since most installations have no extension module.
-WPMSYSTEM_HEATING_CIRCUIT_4_5_FLOW_SENSOR_TYPES = [
+# Heating circuits 4 and 5 need the WPE extension module. pystiebeleltron
+# 0.11.0 reads their temperatures as an optional block, so the sensors are only
+# created once the controller answers it. Circuit 5 is not confirmed on
+# hardware yet and stays disabled by default.
+WPMSYSTEM_HEATING_CIRCUIT_4_5_SENSOR_TYPES = [
+    create_temperature_entity_description(
+        ACTUAL_TEMPERATURE_HK4,
+        lambda api: api.heating_circuit_4_5_values.actual_temperature_hk_4,
+    ),
+    create_temperature_entity_description(
+        TARGET_TEMPERATURE_HK4,
+        lambda api: api.heating_circuit_4_5_values.set_temperature_hk_4,
+    ),
     optional_heating_circuit(
-        create_temperature_entity_description(key, heating_circuit_4_5_flow(field))
-    )
-    for key, field in (
-        (ACTUAL_TEMPERATURE_HK4, "actual_temperature_hk_4"),
-        (TARGET_TEMPERATURE_HK4, "set_temperature_hk_4"),
-        (ACTUAL_TEMPERATURE_HK5, "actual_temperature_hk_5"),
-        (TARGET_TEMPERATURE_HK5, "set_temperature_hk_5"),
-    )
+        create_temperature_entity_description(
+            ACTUAL_TEMPERATURE_HK5,
+            lambda api: api.heating_circuit_4_5_values.actual_temperature_hk_5,
+        )
+    ),
+    optional_heating_circuit(
+        create_temperature_entity_description(
+            TARGET_TEMPERATURE_HK5,
+            lambda api: api.heating_circuit_4_5_values.set_temperature_hk_5,
+        )
+    ),
 ]
 
 
@@ -1490,16 +1464,16 @@ WPMSYSTEM_SENSOR_TYPES = WPM_BASE_SENSOR_TYPES + WPM_POWER_CONSUMPTION_SENSOR_TY
 # separate from the device's energy windows and intentionally creates no LTS.
 WPMSYSTEM_ESTIMATED_COP_SENSOR_TYPES = [
     StiebelEltronSensorEntityDescription(
-        key="estimated_water_inverter_cop_heating_hp_1",
-        translation_key="estimated_water_inverter_cop_heating_hp_1",
+        key=ESTIMATED_WATER_INVERTER_COP_HEATING_HP_1,
+        translation_key=ESTIMATED_WATER_INVERTER_COP_HEATING_HP_1,
         entity_category=EntityCategory.DIAGNOSTIC,
         entity_registry_enabled_default=False,
         state_class=None,
         modbus_register=lambda api: estimated_water_inverter_cop(api, "heating"),
     ),
     StiebelEltronSensorEntityDescription(
-        key="estimated_water_inverter_cop_dhw_hp_1",
-        translation_key="estimated_water_inverter_cop_dhw_hp_1",
+        key=ESTIMATED_WATER_INVERTER_COP_DHW_HP_1,
+        translation_key=ESTIMATED_WATER_INVERTER_COP_DHW_HP_1,
         entity_category=EntityCategory.DIAGNOSTIC,
         entity_registry_enabled_default=False,
         state_class=None,
@@ -1547,7 +1521,6 @@ async def async_setup_entry(
                 + WPMSYSTEM_COOLING_EFFICIENCY_SENSOR_TYPES
                 + WPMSYSTEM_DHW_EFFICIENCY_SENSOR_TYPES
                 + WPMSYSTEM_RUNTIME_SENSOR_TYPES
-                + WPMSYSTEM_HEATING_CIRCUIT_4_5_FLOW_SENSOR_TYPES
                 + WPMSYSTEM_ESTIMATED_COP_SENSOR_TYPES
             )
     else:
@@ -1557,6 +1530,16 @@ async def async_setup_entry(
         StiebelEltronISGSensor(coordinator, entry, description)
         for description in descriptions
     ])
+    if model is ControllerModel.WPMsystem:
+        # Like the circuits' climate entities, limited to WPMsystem, the only
+        # controller confirmed with the WPE extension module.
+        async_add_when_served(
+            entry,
+            "heating_circuit_4_5_values",
+            WPMSYSTEM_HEATING_CIRCUIT_4_5_SENSOR_TYPES,
+            lambda description: StiebelEltronISGSensor(coordinator, entry, description),
+            async_add_devices,
+        )
     if model is ControllerModel.LWZ_R290:
         # Only the THZ 7.1 (LWZ_R290) is confirmed on hardware.
         async_add_when_served(
