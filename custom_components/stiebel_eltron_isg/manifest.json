@@ -25,5 +25,5 @@
   "requirements": [
     "pystiebeleltron>=0.11.0,<0.12.0"
   ],
-  "version": "2025.10.0"
+  "version": "2026.12-beta1.post1"
 }
